@@ -1,0 +1,34 @@
+<header class="mast">
+  <div class="identity"><b>Vivic</b><span>本地全双工交互台</span></div>
+  <div class="readouts"><span id="privacy">等待本地服务</span><span id="liveLatency" title="从检测到停说至浏览器安排首包播放">首音 — ms</span></div>
+  <button type="button" id="deskSettings">连接设置</button>
+</header>
+<main class="workbench" id="desk">
+  <nav id="sceneTabs" aria-label="选择场景">
+    <button data-scene="museum" aria-pressed="true">海船博物馆</button>
+    <button data-scene="meeting" aria-pressed="false">实时会议纪要</button>
+    <button data-scene="free" aria-pressed="false">自由对话</button>
+  </nav>
+  <div class="columns">
+    <section class="workspace">
+      <p class="kioskKicker" aria-hidden="true">Vivic · 智能讲解</p>
+      <h1 id="sceneTitle">泉州湾宋代海船</h1><p id="sceneDescription"></p>
+      <div id="consoleMount"></div>
+      <section class="prompts"><h2>试着问</h2><div id="suggestions"></div></section>
+      <section class="dialogue"><h2>实时对话</h2><div id="deskChat"></div></section>
+    </section>
+    <aside class="material">
+      <figure id="museumPlate">
+        <img src="img/song-ship.jpg" alt="泉州湾宋代海船出土船体" width="1024" height="757">
+        <figcaption><strong>泉州湾宋代海船</strong><span>1974 年后渚港出土 · 摄影 meckleychina，CC BY 2.0</span></figcaption>
+      </figure>
+      <section class="cardsPanel"><h2>现场卡片</h2><div id="cards" aria-live="polite"><p class="emptyCards">讲解中的数据与要点会出现在这里。</p></div></section>
+      <section class="voicesPanel"><h2>播报音色</h2><output id="voicePill">小V</output><div id="voiceButtons"></div>
+        <label class="cloneToggle"><span>授权五秒声音复刻</span><input id="cloneConsent" type="checkbox" role="switch"></label>
+        <p id="cloneStatus" aria-live="polite">只采集本次通话中你的清晰语音，挂断后清除。</p>
+        <button id="useClone" hidden>使用我的声音</button>
+      </section>
+    </aside>
+  </div>
+  <p class="kioskFoot" aria-hidden="true">本地运行 · 无云端</p>
+</main>
