@@ -23,6 +23,7 @@
 - **MOSS-Live / OpenAI-Realtime Compatible API (`/v1/realtime`)**: Drop-in WebSocket realtime voice gateway with multi-tenant API keys (`src/admin.ts`), per-key usage metering, file upload (`/v1/files`), and long-term user memory backed by native `node:sqlite`.
 - **Cloud API + 100% Air-Gapped Local GPU**: Switch between Cloud providers (DeepSeek / OpenAI-compatible LLM + Volcengine SeedASR 2.0 / Alibaba Bailian ASR + Volcengine Seed-TTS 3.0) and completely offline local inference (SGLang / Ollama + CPU Sherpa-ONNX Paraformer + Qwen3-TTS streaming voice cloning) via environment variables alone.
 - **Audio-Visual Sync & Structured Cards**: Stream inline `[cue:...]` board/slide cues synchronized to exact audio frames (`response.cue`), rich UI cards (`show_card`), live voice switching (`change_voice`), polite automatic hang-up (`end_call`), and background task delegation.
+- **Low-Latency Pipeline & On-Demand Read-Only Vision**: Six-clock end-to-end latency telemetry, zero-LLM deterministic fast controls (volume/speed/pause/resume/single-task cancel), optional cloud prefix preheat and output-gated pause-window speculation (`LIVE_SPECULATIVE_MODE=prefill|gated`), plus opt-in read-only `look_screen` over `tagged-v1` frames with DOM element-snapped overlays and dual privacy gates while keeping the main chat LLM pure-text.
 - **Built-In Offline Demo Desk (`/demo`)**: Zero-CDN local web workspace for museum docent, meeting notes, and free-talk scenarios with live voice cloning and structured card rendering.
 
 ---

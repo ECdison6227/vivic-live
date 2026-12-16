@@ -11,10 +11,13 @@ import {
   LEGACY_VOLC_TTS_V2_URL,
 } from './providers/volcTts.ts';
 import { canonicalVoiceId, DEFAULT_VOICE, isUnmappedLegacyVolcVoiceId, isUnmappedV3VolcVoiceId, legacyVoiceId } from './tools/voice.ts';
+import type { FastControlMode } from './controls.ts';
+import type { VisionConfig } from './vision.ts';
 
 export type LlmProfile = 'deepseek' | 'openai-compatible' | 'sglang';
 export type LlmToolMode = 'native' | 'auto' | 'prompt' | 'off';
 export type LlmToolFallback = 'prompt' | 'off';
+export type SpeculativeMode = 'off' | 'prefill' | 'gated';
 
 const TTS_PROVIDERS = ['volc', 'deepseek', 'local'] as const;
 export const ASR_PROVIDERS = [...TTS_PROVIDERS, 'bailian'] as const;
@@ -131,7 +134,19 @@ export interface Config {
     toolMode: LlmToolMode;
     /** Target mode when toolMode='auto' degrades after a native tool failure. */
     toolFallback: LlmToolFallback;
+    /** When true, preheat static prompt prefix + connection on cloud profiles too. */
+    cloudPreheat: boolean;
   };
+  /** Zero-LLM full-utterance fast controls (off | standard | all). */
+  fastControls: FastControlMode;
+  /** Pause-window speculative execution settings (off | prefill | gated). */
+  speculative: {
+    mode: SpeculativeMode;
+    stableMs: number;
+    maxAttempts: number;
+  };
+  /** Optional independent multimodal endpoint for on-demand read-only look_screen tool. */
+  vision?: VisionConfig;
   usageLog: string;
   /** Web search for the realtime model and the background agent ('off' in air-gapped local mode). */
   search: { provider: 'deepseek' | 'bing' | 'bocha' | 'tavily' | 'off'; key?: string };
@@ -164,6 +179,83 @@ function parseToolFallback(raw: string | undefined, fallback: LlmToolFallback): 
   if (v === 'none') return 'off';
   if (v === 'prompt' || v === 'off') return v;
   throw new Error(`LIVE_LLM_TOOL_FALLBACK 只能是 prompt 或 off（当前值：${raw}）`);
+}
+
+function parseFastControls(raw: string | undefined): FastControlMode {
+  const v = raw?.trim().toLowerCase();
+  if (!v || v === '1' || v === 'true' || v === 'standard') return 'standard';
+  if (v === '0' || v === 'false' || v === 'off' || v === 'none') return 'off';
+  if (v === 'all') return 'all';
+  throw new Error(`LIVE_FAST_CONTROLS 只能是 off、standard 或 all（当前值：${raw}）`);
+}
+
+function parseSpeculativeMode(raw: string | undefined): SpeculativeMode {
+  const v = raw?.trim().toLowerCase();
+  if (!v || v === '0' || v === 'false' || v === 'off' || v === 'none') return 'off';
+  if (v === 'prefill' || v === 'gated') return v;
+  throw new Error(`LIVE_SPECULATIVE_MODE 只能是 off、prefill 或 gated（当前值：${raw}）`);
+}
+
+function loadVisionConfig(env: NodeJS.ProcessEnv, offline: boolean, dsKey: string, dsBaseUrl: string): VisionConfig | undefined {
+  const provider = env.LIVE_VISION_PROVIDER?.trim().toLowerCase() || '';
+  const useDeepSeekShortcut = provider === 'deepseek';
+  if (provider && provider !== 'deepseek' && provider !== 'openai-compatible' && provider !== 'off' && provider !== 'none') {
+    throw new Error(`LIVE_VISION_PROVIDER 只能是 deepseek、openai-compatible 或 off（当前值：${env.LIVE_VISION_PROVIDER}）`);
+  }
+  if (provider === 'off' || provider === 'none') return undefined;
+  const baseUrl = (env.LIVE_VISION_BASE_URL?.trim() || (useDeepSeekShortcut ? dsBaseUrl : '')).replace(/\/+$/, '');
+  const model = env.LIVE_VISION_MODEL?.trim() || (useDeepSeekShortcut ? 'deepseek-flash' : '');
+  if (!baseUrl && !model) return undefined;
+  if (useDeepSeekShortcut && offline) {
+    throw new Error('离线模式下不允许启用云端 DeepSeek 看屏（LIVE_VISION_PROVIDER=deepseek）');
+  }
+  if (!baseUrl || !model) {
+    throw new Error('启用按需看屏需同时设置 LIVE_VISION_BASE_URL 和 LIVE_VISION_MODEL（或设置 LIVE_VISION_PROVIDER=deepseek）');
+  }
+  const parsed = URL.parse(baseUrl);
+  if (!parsed || (parsed.protocol !== 'https:' && parsed.protocol !== 'http:')) {
+    throw new Error(`LIVE_VISION_BASE_URL 不是合法的 HTTP(S) 地址（当前值：${baseUrl}）`);
+  }
+  if (parsed.protocol === 'http:' && !isLocalOrPrivateUrl(baseUrl)) {
+    throw new Error(`LIVE_VISION_BASE_URL 使用明文 http 时仅允许本机或内网地址（当前值：${baseUrl}）`);
+  }
+  if (offline && !isLocalOrPrivateUrl(baseUrl)) {
+    throw new Error(`离线模式下 LIVE_VISION_BASE_URL 不允许指向外网地址（当前值：${baseUrl}）`);
+  }
+  const isDeepSeekVision = useDeepSeekShortcut || /deepseek/i.test(baseUrl) || /^deepseek-/i.test(model);
+  const apiKey = offline ? '' : (env.LIVE_VISION_API_KEY?.trim() || (isDeepSeekVision ? dsKey : ''));
+  if (useDeepSeekShortcut && !apiKey) {
+    throw new Error('启用 LIVE_VISION_PROVIDER=deepseek 需要配置 DEEPSEEK_API_KEY 或 LIVE_VISION_API_KEY');
+  }
+  const timeoutMs = nonNegativeMs(env.LIVE_VISION_TIMEOUT_MS, 6000, 'LIVE_VISION_TIMEOUT_MS') || 6000;
+  const maxFrameAgeMs = nonNegativeMs(env.LIVE_VISION_MAX_FRAME_AGE_MS, 30_000, 'LIVE_VISION_MAX_FRAME_AGE_MS') || 30_000;
+  const minIntervalMs = nonNegativeMs(env.LIVE_VISION_MIN_INTERVAL_MS, 0, 'LIVE_VISION_MIN_INTERVAL_MS');
+  const maxPerMinute = Number(env.LIVE_VISION_MAX_PER_MINUTE ?? 20);
+  if (!Number.isSafeInteger(maxPerMinute) || maxPerMinute < 0) {
+    throw new Error('LIVE_VISION_MAX_PER_MINUTE 必须是非负整数');
+  }
+  const rawCost = env.LIVE_VISION_COST_YUAN_PER_CALL?.trim();
+  let costYuanPerCall: number | undefined;
+  if (rawCost) {
+    const n = Number(rawCost);
+    if (!Number.isFinite(n) || n < 0) throw new Error('LIVE_VISION_COST_YUAN_PER_CALL 必须是非负数字');
+    costYuanPerCall = n;
+  } else if (offline || isLocalOrPrivateUrl(baseUrl)) {
+    costYuanPerCall = 0;
+  } else if (isDeepSeekVision) {
+    // DeepSeek-V4.1-Flash caps each image at 384 tokens (~0.002 yuan/call peak incl. JSON output).
+    costYuanPerCall = 0.002;
+  }
+  return {
+    baseUrl,
+    apiKey,
+    model,
+    timeoutMs,
+    maxFrameAgeMs,
+    minIntervalMs,
+    maxPerMinute,
+    costYuanPerCall,
+  };
 }
 
 function nonNegativeMs(raw: string | undefined, fallback: number, name: string): number {
@@ -389,7 +481,15 @@ export function loadConfig(env = process.env): Config {
       idleTimeoutMs: optionalMs(env.LIVE_LLM_IDLE_TIMEOUT_MS, spec.defaultIdleTimeoutMs, 'LIVE_LLM_IDLE_TIMEOUT_MS') ?? 0,
       toolMode: parseToolMode(env.LIVE_LLM_TOOL_MODE, spec.defaultToolMode),
       toolFallback: parseToolFallback(env.LIVE_LLM_TOOL_FALLBACK, spec.defaultToolFallback),
+      cloudPreheat: parseBool(env.LIVE_CLOUD_PREHEAT, false),
     },
+    fastControls: parseFastControls(env.LIVE_FAST_CONTROLS),
+    speculative: {
+      mode: parseSpeculativeMode(env.LIVE_SPECULATIVE_MODE),
+      stableMs: nonNegativeMs(env.LIVE_SPECULATIVE_STABLE_MS, 260, 'LIVE_SPECULATIVE_STABLE_MS') || 260,
+      maxAttempts: Math.max(1, Math.min(4, Number(env.LIVE_SPECULATIVE_MAX_ATTEMPTS || 2) || 2)),
+    },
+    vision: loadVisionConfig(env, spec.offline, dsKey, (env.DEEPSEEK_BASE_URL || LLM_PROFILES.deepseek.defaultBaseUrl).replace(/\/+$/, '')),
     usageLog: env.LIVE_USAGE_LOG || 'logs/usage.jsonl',
     // DeepSeek Search (5 元/千次) when a DeepSeek key exists; LIVE_SEARCH_PROVIDER overrides. Off under sglang.
     search: pickSearch(env, dsKey, profile),

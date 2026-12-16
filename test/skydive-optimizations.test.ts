@@ -1,0 +1,754 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { devNull } from 'node:os';
+import { classifyFastControl, isSpeculativeMatch } from '../src/controls.ts';
+import { loadConfig } from '../src/config.ts';
+import { RealtimeSession } from '../src/session.ts';
+import { createOpenAiVisionProvider, isSensitiveScreenContext, normalizeScreenContext, sanitizeUrlForVision, validateAndSnapAnnotations, VisionFrameStore } from '../src/vision.ts';
+import { DeepSeekChunkedAsr } from '../src/providers/deepseekAsr.ts';
+import { FakeAsr, harness, llmText, llmTool, mockFetch, sleep, type Script } from './helpers.ts';
+
+const VALID_JPEG = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x01, 0xff, 0xd9]);
+const VALID_JPEG_2 = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0x4a, 0x46, 0x49, 0x46, 0x00, 0x02, 0xff, 0xd9]);
+
+function loudPcm(ms: number): Buffer {
+  const samples = Math.floor(ms * 16);
+  const buf = Buffer.alloc(samples * 2);
+  for (let i = 0; i < samples; i++) buf.writeInt16LE(i % 2 === 0 ? 8000 : -8000, i * 2);
+  return buf;
+}
+
+function silentPcm(ms: number): Buffer {
+  return Buffer.alloc(Math.floor(ms * 16) * 2);
+}
+
+test('classifyFastControl matches deterministic Chinese/English commands and strictly rejects task sentences and high-risk approvals', () => {
+  const base = { speaking: false, paused: false, runningDelegations: 0, autoEndCall: true, personaNames: ['小V'] };
+  assert.equal(classifyFastControl('大声点', base), 'volume_up');
+  assert.equal(classifyFastControl('小V，大声点', base), 'volume_up');
+  assert.equal(classifyFastControl('小V，不对', base), null);
+  assert.equal(classifyFastControl('小V，大声点，然后查天气', base), null);
+  assert.equal(classifyFastControl('麻烦小声一点。', base), 'volume_down');
+  assert.equal(classifyFastControl('说快一点！', base), 'speed_up');
+  assert.equal(classifyFastControl('语速慢点', base), 'speed_down');
+  assert.equal(classifyFastControl('恢复正常语速', base), 'speed_reset');
+  assert.equal(classifyFastControl('please speak louder', base), 'volume_up');
+
+  // State-gated intents
+  assert.equal(classifyFastControl('暂停一下', base), null);
+  assert.equal(classifyFastControl('暂停一下', { ...base, speaking: true }), 'pause_output');
+  // Standard barge-in stop words must NOT be hijacked as soft pause_output
+  for (const bargeWord of ['停一下', '等一下', '先别说', 'hold on', 'wait a sec']) {
+    assert.equal(classifyFastControl(bargeWord, { ...base, speaking: true }, 'all'), null, bargeWord);
+  }
+  assert.equal(classifyFastControl('继续说', { ...base, paused: false }), null);
+  assert.equal(classifyFastControl('继续说', { ...base, paused: true }), 'resume_output');
+  assert.equal(classifyFastControl('取消任务', base), null);
+  assert.equal(classifyFastControl('取消任务', { ...base, runningDelegations: 1 }), 'cancel_task');
+  assert.equal(classifyFastControl('取消任务', { ...base, runningDelegations: 2 }), null);
+
+  // Instant farewell only in 'all' mode with no running delegations; ambiguous '先这样' must NOT hang up
+  assert.equal(classifyFastControl('拜拜', base, 'standard'), null);
+  assert.equal(classifyFastControl('拜拜', base, 'all'), 'farewell');
+  assert.equal(classifyFastControl('先这样', base, 'all'), null);
+  assert.equal(classifyFastControl('拜拜', { ...base, runningDelegations: 1 }, 'all'), null);
+
+  // Task-like sentences & connectors must NEVER be swallowed
+  for (const taskSentence of [
+    '取消我下午三点的会议',
+    '停止计时器',
+    '大声点，然后查一下天气',
+    '快点帮我查一下航班',
+    '暂停一下并且保存记录',
+    'cancel my 3pm meeting',
+    'stop the timer',
+  ]) {
+    assert.equal(classifyFastControl(taskSentence, { ...base, speaking: true, runningDelegations: 1 }, 'all'), null, taskSentence);
+  }
+
+  // Hard redline: voice approval / confirmation words NEVER classify as a control
+  for (const approval of ['确认', '发吧', '发送', '同意', '付款', '买吧', '删除', '提交', 'yes', 'send it', 'confirm', 'approve']) {
+    assert.equal(classifyFastControl(approval, { ...base, speaking: true, runningDelegations: 1 }, 'all'), null, approval);
+  }
+});
+
+test('isSpeculativeMatch tolerates trailing modal particles while rejecting semantic edits', () => {
+  assert.equal(isSpeculativeMatch('明天北京天气怎么样', '明天北京天气怎么样？'), true);
+  assert.equal(isSpeculativeMatch('明天北京天气怎么样', '明天北京天气怎么样啊'), true);
+  assert.equal(isSpeculativeMatch('你是学生', '你是学生么'), false);
+  assert.equal(isSpeculativeMatch('明天北京天气怎么样', '明天上海天气怎么样'), false);
+  assert.equal(isSpeculativeMatch('帮我查一下', '帮我查一下明天去杭州的高铁'), false);
+});
+
+test('zero-LLM fast controls adjust volume/speed, pause/resume playback, cancel single delegation, and support opt-in instant farewell', async t => {
+  const h = harness({
+    llm: () => llmTool('d1', 'delegate_task', JSON.stringify({ objective: '调研竞品价格' }), '好的，我让后台先查。'),
+    ttsChunks: 8,
+    ttsDelayMs: 5,
+  });
+  t.after(() => h.session.close());
+
+  // 1. Volume up: 0 LLM calls!
+  h.asr.say('大声一点', true);
+  await h.waitFor('response.audio.done', 1);
+  assert.equal(h.requests.length, 0, 'volume control must bypass LLM completely');
+  const cfgEv = h.find('media.output.configured').at(-1);
+  assert.equal(cfgEv.data.volume_db, 3);
+  const ctrlEv = h.find('control.executed').at(-1);
+  assert.equal(ctrlEv.data.intent, 'volume_up');
+  assert.equal(h.find('response.audio.first').at(-1).data.fastControl, true);
+  h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
+
+  // 2. Speed down: 0 LLM calls!
+  h.asr.say('说慢点', true);
+  await h.waitFor('response.audio.done', 2);
+  assert.equal(h.requests.length, 0, 'speed control must bypass LLM completely');
+  assert.equal(h.find('media.output.configured').at(-1).data.speed, 0.85);
+  h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
+
+  // 3. Pause & resume active speech without killing the run, plus in-place volume adjustment
+  h.asr.say('帮我查一下竞品价格', true); // triggers LLM + delegation d1 + 800ms speech
+  await h.waitFor('response.audio.started', 3);
+  assert.equal(h.requests.length, 1);
+  // In-place volume adjustment while speaking must NOT interrupt the active reply!
+  h.asr.say('大声点', true);
+  const inPlaceVol = h.find('control.executed').find(e => e.data.intent === 'volume_up' && e.data.in_place === true);
+  assert.ok(inPlaceVol, 'volume adjustment during active speech must execute in-place');
+  assert.equal(h.find('response.interrupted').length, 0, 'in-place volume must not interrupt active run');
+  h.asr.say('暂停一下', true);
+  await sleep(60);
+  const pausedCtrl = h.find('control.executed').find(e => e.data.intent === 'pause_output');
+  assert.ok(pausedCtrl, 'pause_output executed');
+  assert.equal(h.find('response.interrupted').length, 0, 'pause must not destroy the active run');
+  const binsAtPause = h.binaries;
+  await sleep(160);
+  assert.equal(h.binaries, binsAtPause, 'manual pause must freeze server audio pumping');
+  h.asr.say('继续说', true);
+  await h.waitFor('response.audio.done', 3);
+  assert.ok(h.binaries > binsAtPause, 'resume must continue pumping remaining audio');
+  assert.ok(h.find('control.executed').some(e => e.data.intent === 'resume_output'));
+  h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
+
+  // 4. Cancel the single running delegation with 0 extra LLM calls
+  h.asr.say('取消任务', true);
+  await h.waitFor('session.delegation.cancelled', 1);
+  assert.equal(h.requests.length, 1, 'cancel_task fast control must bypass LLM');
+  assert.ok(h.find('control.executed').some(e => e.data.intent === 'cancel_task'));
+  await h.waitFor('response.audio.done', 4);
+  h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
+
+  // 5. Opt-in instant farewell with fast_controls='all'
+  h.send({ action: 'session.update', session: { fast_controls: 'all' } });
+  h.asr.say('拜拜', true);
+  await h.waitFor('session.ending', 1);
+  assert.equal(h.requests.length, 1, 'instant farewell in all mode must bypass LLM');
+  assert.ok(h.find('control.executed').some(e => e.data.intent === 'farewell'));
+});
+
+test('six-clock telemetry captures vadEnd, llmTTFT, firstSegment, cloud TTS first byte, client chunk ack, and barge-in latency', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vivic-clocks-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const usageLog = join(dir, 'usage.jsonl');
+  const h = harness({
+    llm: () => llmText('今天北京晴转多云，气温二十度，非常适合出门散步。'),
+    ttsChunks: 6,
+    ttsDelayMs: 10,
+  }, { env: { LIVE_USAGE_LOG: usageLog } });
+  t.after(() => h.session.close());
+
+  // Simulate real VAD onset + hangover stop before ASR finalizes
+  h.session.onBinary(loudPcm(160));
+  h.session.onBinary(silentPcm(460));
+  await sleep(30);
+  h.asr.say('今天北京天气怎么样', true);
+
+  const [first] = await h.waitFor('response.audio.first');
+  assert.equal(typeof first.data.vadEndToAsrFinalMs, 'number');
+  assert.ok(first.data.vadEndToAsrFinalMs >= 20, `expected vadEndToAsrFinalMs >= 20, got ${first.data.vadEndToAsrFinalMs}`);
+  assert.equal(typeof first.data.asrFinalToLlmFirstTokenMs, 'number');
+  assert.equal(typeof first.data.ttftToFirstSegmentMs, 'number');
+  assert.equal(typeof first.data.segmentToTtsFirstByteMs, 'number');
+  assert.equal(typeof first.data.firstAudioFromVadEndMs, 'number');
+  assert.equal(first.data.firstAudioFromVadEndMs, first.data.vadEndToAsrFinalMs + first.data.firstAudioFromAsrFinalMs);
+
+  const started = h.find('response.audio.started')[0];
+  assert.equal(typeof started.data.tts_first_packet_ms, 'number', 'cloud TTS must also report tts_first_packet_ms');
+
+  const firstCtx = h.find('response.audio.context')[0];
+  await sleep(15);
+  h.send({ action: 'playback.chunk.completed', run_id: firstCtx.data.run_id, chunk_id: firstCtx.data.chunk_id });
+  const [acked] = await h.waitFor('response.audio.acked');
+  assert.equal(acked.data.chunk_id, firstCtx.data.chunk_id);
+  assert.ok(acked.data.sentToClientFirstAckMs >= 10);
+
+  // Trigger barge-in and verify barge_in_ms
+  h.session.onBinary(loudPcm(160));
+  h.asr.say('停一下', false);
+  const [stopped] = await h.waitFor('response.audio.stop');
+  assert.equal(typeof stopped.data.barge_in_ms, 'number');
+
+  h.session.close();
+  const usage = await t.waitFor(async () => JSON.parse(await readFile(usageLog, 'utf8')));
+  assert.deepEqual(usage.firstPackets, [first.data]);
+  assert.equal(usage.clientPlaybackAcks.length, 1);
+  assert.equal(usage.bargeInLatenciesMs.length, 1);
+});
+
+test('cloud prefix preheat warms connection/cache and separates preheatLlmPrompt from turn llmPrompt', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'vivic-preheat-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const usageLog = join(dir, 'usage.jsonl');
+  const h = harness({
+    llm: body => [
+      `data: ${JSON.stringify({ usage: { prompt_tokens: 1200, prompt_cache_hit_tokens: body.max_tokens === 1 ? 0 : 1100, completion_tokens: body.max_tokens === 1 ? 1 : 8 } })}\n\n`,
+      ...llmText('你好，我在。'),
+    ],
+  }, { env: { LIVE_CLOUD_PREHEAT: '1', LIVE_USAGE_LOG: usageLog } });
+  t.after(() => h.session.close());
+
+  await t.waitFor(() => assert.equal(h.requests.length, 1));
+  assert.equal(h.requests[0].max_tokens, 1);
+
+  h.asr.say('测试一下', true);
+  await h.waitFor('response.audio.done');
+  assert.equal(h.requests.length, 2);
+  h.session.close();
+  const usage = await t.waitFor(async () => JSON.parse(await readFile(usageLog, 'utf8')));
+  assert.equal(usage.preheatLlmPrompt, 1200);
+  assert.equal(usage.llmPrompt, 1200);
+  assert.equal(usage.llmCached, 1100);
+});
+
+test('output-gated speculative run buffers text and tools strictly until final confirms match, and leaks zero side effects on mismatch', async t => {
+  // Part A: HIT path with buffered show_card tool
+  await t.test('hit promotes buffered text & tool call only after final', async t => {
+    const h = harness({
+      llm: () => llmTool('card_1', 'show_card', JSON.stringify({
+        title: '北京天气',
+        blocks: [{ type: 'stats', items: [{ label: '温度', value: '20', unit: '℃' }] }],
+      }), '今天北京晴天二十度。'),
+    }, { env: { LIVE_SPECULATIVE_MODE: 'gated', LIVE_SPECULATIVE_STABLE_MS: '40' } });
+    t.after(() => h.session.close());
+
+    h.asr.say('明天北京天气怎么样', false);
+    await sleep(100); // speculative run starts & finishes completely inside buffer
+    assert.equal(h.requests.length, 1, 'speculative request fired during pause window');
+    assert.equal(h.find('response.audio.started').length, 0, 'ZERO audio before final');
+    assert.equal(h.find('response.card').length, 0, 'ZERO cards before final');
+    assert.equal(h.binaries, 0, 'ZERO binary audio before final');
+
+    // Final arrives with trailing particle — should match and promote without a 2nd LLM call!
+    h.asr.say('明天北京天气怎么样啊', true);
+    const cards = await h.waitFor('response.card', 1);
+    assert.equal(cards.length, 1, 'buffered show_card must emit once final confirms');
+    const done = await h.waitFor('response.audio.done', 1);
+    assert.equal(done.length, 1);
+    assert.equal(h.requests.length, 1, 'promoted speculative run avoids duplicate LLM call');
+    assert.equal(h.find('response.audio.first')[0].data.speculative, 'hit');
+  });
+
+  // Part B: MISMATCH path with dangerous/side-effect tools (delegate_task + end_call + show_card)
+  await t.test('mismatch discards buffered text and tools with zero leaked side effects', async t => {
+    let callIdx = 0;
+    const h = harness({
+      llm: () => {
+        callIdx++;
+        if (callIdx === 1) {
+          return llmTool('dlg_spec', 'delegate_task', JSON.stringify({ objective: '错误草稿任务' }), '好的我这就去办。');
+        }
+        return llmText('好的，我帮你查上海的天气。');
+      },
+    }, { env: { LIVE_SPECULATIVE_MODE: 'gated', LIVE_SPECULATIVE_STABLE_MS: '40' } });
+    t.after(() => h.session.close());
+
+    h.asr.say('帮我查一下北京天气', false);
+    await sleep(100);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.find('session.delegation.created').length, 0, 'speculative delegation must remain gated');
+    assert.equal(h.binaries, 0);
+
+    // User actually changed target city in final transcript
+    h.asr.say('帮我查一下上海天气', true);
+    await h.waitFor('response.audio.done', 1);
+    assert.equal(h.requests.length, 2, 'mismatch triggers fresh LLM call');
+    assert.equal(h.find('session.delegation.created').length, 0, 'discarded speculative delegation must never fire');
+    assert.equal(h.find('output.transcript.done')[0].data.text, '好的，我帮你查上海的天气。');
+  });
+
+  // Part C: Prefill mode warms KV prefix without emitting output
+  await t.test('prefill mode runs max_tokens=1 warmup on stable partial', async t => {
+    const h = harness({
+      llm: body => body.max_tokens === 1 ? llmText('好') : llmText('上海今天多云。'),
+    }, { env: { LIVE_SPECULATIVE_MODE: 'prefill', LIVE_SPECULATIVE_STABLE_MS: '40' } });
+    t.after(() => h.session.close());
+
+    h.asr.say('上海今天天气怎么样', false);
+    await sleep(100);
+    assert.equal(h.requests.length, 1);
+    assert.equal(h.requests[0].max_tokens, 1);
+    assert.equal(h.binaries, 0);
+
+    h.asr.say('上海今天天气怎么样', true);
+    await h.waitFor('response.audio.done', 1);
+    assert.equal(h.requests.length, 2);
+    assert.equal(h.find('response.audio.first')[0].data.speculative, 'prefill');
+  });
+});
+
+test('on-demand read-only look_screen keeps main LLM pure-text, enforces dual privacy gate, and snaps overlays to DOM elements', async t => {
+  const visionCalls: any[] = [];
+  const { requests } = mockFetch({
+    llm: body => {
+      if (body.messages.some((m: any) => m.role === 'tool')) {
+        return llmText('搜索按钮在右上角，我已经帮你圈出来了。');
+      }
+      return llmTool('look_1', 'look_screen', JSON.stringify({ question: '搜索按钮在哪里', source: 'screen', annotate: true }));
+    },
+  });
+  const events: any[] = [];
+  const asr = new FakeAsr();
+  const cfg = loadConfig({
+    VOLC_API_KEY: 'k', LIVE_LLM_API_KEY: 'k', LIVE_LLM_BASE_URL: 'https://llm.test', LIVE_LLM_MODEL: 'm', LIVE_USAGE_LOG: devNull,
+    LIVE_VISION_BASE_URL: 'http://127.0.0.1:11434/v1', LIVE_VISION_MODEL: 'qwen3-vl:4b',
+  });
+  const session = new RealtimeSession(cfg, {
+    sendJson: e => events.push(e),
+    sendBinary: () => {},
+    close: () => {},
+  }, {
+    createAsr: () => asr as any,
+    visionProvider: async req => {
+      visionCalls.push(req);
+      return {
+        summary: '右上角有「搜索」按钮',
+        annotations: [
+          // Intentionally inaccurate raw coords (0.9, 0.9) — must snap cleanly to #search-btn!
+          { id: 'ov-search', kind: 'circle', elementId: '#search-btn', x: 0.9, y: 0.9, w: 0.05, h: 0.05, label: '搜索按钮' },
+        ],
+      };
+    },
+  });
+  t.after(() => session.close());
+
+  session.onText(JSON.stringify({ action: 'attach_session' }));
+  session.onText(JSON.stringify({ action: 'media.mode', binary_protocol: 'tagged-v1' }));
+
+  // Frame sent BEFORE video.state enabled must be dropped!
+  session.onBinary(Buffer.concat([Buffer.from([0x02]), VALID_JPEG]));
+  assert.equal(events.filter(e => e.action === 'video.state.updated').length, 0);
+
+  // Enable screen sharing & upload frame + non-secret DOM elements + URL with query token
+  session.onText(JSON.stringify({ action: 'video.state', source: 'screen', enabled: true }));
+  session.onText(JSON.stringify({
+    action: 'client_context.update',
+    context: {
+      screen: {
+        url: 'https://shop.example.com/catalog?utm_source=ad&session_sig=SECRET123#frag',
+        title: '商品列表',
+        elements: [
+          { id: '#search-btn', label: '搜索', role: 'button', x: 0.72, y: 0.08, w: 0.12, h: 0.06, risk: 'read' },
+        ],
+      },
+    },
+  }));
+  session.onBinary(Buffer.concat([Buffer.from([0x02]), VALID_JPEG]));
+
+  asr.say('帮我看一下搜索按钮在哪里', true);
+  await t.waitFor(() => assert.equal(events.filter(e => e.action === 'response.overlay').length, 1));
+  await t.waitFor(() => assert.equal(events.filter(e => e.action === 'response.audio.done').length, 1));
+  // Complete playback of the short ack ("我看看画面。") so the follow-up answer plays immediately.
+  session.onText(JSON.stringify({ action: 'playback.completed', ...events.filter(e => e.action === 'response.audio.done')[0].data }));
+  await t.waitFor(() => assert.equal(events.filter(e => e.action === 'response.audio.done').length, 2));
+
+  // Verify main conversation LLM stays 100% pure text (zero image_url ever enters history!)
+  for (const req of requests) {
+    for (const m of req.messages) {
+      assert.ok(m.content === null || typeof m.content === 'string', 'main LLM messages must stay pure text');
+    }
+  }
+  // Verify URL query & hash were stripped before visionProvider saw it
+  assert.equal(visionCalls.length, 1);
+  assert.equal(visionCalls[0].url, 'https://shop.example.com/catalog');
+
+  // Verify annotation snapped to #search-btn exact box (0.72, 0.08, 0.12, 0.06) instead of raw (0.9, 0.9)
+  const overlay = events.find(e => e.action === 'response.overlay').data;
+  assert.equal(overlay.visual_only, true);
+  assert.equal(overlay.annotations[0].snapped, true);
+  assert.equal(overlay.annotations[0].x, 0.72);
+  assert.equal(overlay.annotations[0].y, 0.08);
+  assert.equal(overlay.annotations[0].w, 0.12);
+  assert.equal(overlay.annotations[0].h, 0.06);
+
+  // Dual Privacy Gate: switching to a password/login page immediately purges frame & blocks visionProvider!
+  session.onText(JSON.stringify({
+    action: 'client_context.update',
+    context: {
+      screen: {
+        url: 'https://shop.example.com/settings',
+        title: '账户设置',
+        elements: [
+          { id: '#pwd', label: '密码', role: 'input:password', x: 0.2, y: 0.3, w: 0.3, h: 0.05, risk: 'manual_only' },
+        ],
+      },
+    },
+  }));
+  assert.ok(events.some(e => e.action === 'response.overlay.clear' && e.data.reason === 'sensitive_page'));
+  // Even pushing a new JPEG while sensitive must be rejected
+  session.onBinary(Buffer.concat([Buffer.from([0x02]), VALID_JPEG_2]));
+
+  // Ask look_screen again on sensitive page -> visionProvider must NOT be invoked a second time!
+  const beforeCalls = visionCalls.length;
+  asr.say('帮我看一下这个输入框', true);
+  await sleep(100);
+  assert.equal(visionCalls.length, beforeCalls, 'sensitive page must strictly block visionProvider upload');
+});
+
+test('vision privacy helpers, frame dedup, offline URL guard, quiet_actions, and mid-task steering note', async t => {
+  // Offline SGLang rejects external vision URLs
+  assert.throws(() => loadConfig({
+    LIVE_LLM_PROFILE: 'sglang',
+    LIVE_VISION_BASE_URL: 'https://api.external.example/v1',
+    LIVE_VISION_MODEL: 'vl-model',
+  }), /不允许指向外网地址/);
+
+  // URL sanitization & sensitive detection (with boundary precision)
+  assert.equal(sanitizeUrlForVision('https://a.com/x?code=123#tok'), 'https://a.com/x');
+  assert.equal(sanitizeUrlForVision('javascript:alert(1)'), '');
+  assert.equal(isSensitiveScreenContext({ url: 'https://bank.example/checkout' }), true);
+  assert.equal(isSensitiveScreenContext({ url: 'https://shop.example.com/catalog?oauth_token=SECRET' }), true);
+  assert.equal(isSensitiveScreenContext({ url: 'https://news.example/article' }), false);
+  assert.equal(isSensitiveScreenContext({ url: 'https://blog.example.com/author/alice' }), false);
+  assert.equal(isSensitiveScreenContext({ url: 'https://video.example.com/replay/match-1' }), false);
+
+  // Frame store fail-closed, dedup, rate throttle & malformed JPEG drop
+  const store = new VisionFrameStore();
+  assert.equal(store.ingest('screen', VALID_JPEG, 1000), null, 'disabled source drops frames');
+  store.setEnabled('screen', true);
+  assert.equal(store.ingest('screen', VALID_JPEG, 1000), null, 'fail-closed: screen frame dropped before screen context');
+  store.updateScreenContext({ url: 'https://news.example/article', title: '新闻' });
+  assert.equal(store.ingest('screen', Buffer.from('not-a-jpeg'), 1000), null, 'non-JPEG rejected');
+  const f1 = store.ingest('screen', VALID_JPEG, 1000);
+  assert.equal(store.ingest('screen', VALID_JPEG_2, 1050), null, 'rapid burst within 150ms throttled');
+  const f2 = store.ingest('screen', VALID_JPEG, 1500);
+  assert.ok(f1 && f2);
+  assert.equal(f1.seq, f2.seq, 'identical frame deduplicates without advancing seq');
+  assert.equal(f2.changed, false);
+  const f3 = store.ingest('screen', VALID_JPEG_2, 2000);
+  assert.equal(f3?.seq, f1.seq + 1);
+  assert.equal(f3?.changed, true);
+
+  // Sensitive scan runs BEFORE element truncation or bounding-box filtering
+  const manyEls = Array.from({ length: 42 }, (_, i) => ({
+    id: `btn-${i}`, label: `按钮${i}`, role: 'button', x: 0.1, y: 0.1, w: 0.1, h: 0.05, risk: 'read',
+  }));
+  manyEls.push({ id: 'hidden-pwd', label: '密码', role: 'input:password', x: 0, y: 0, w: 0, h: 0, risk: 'manual_only' });
+  const normalizedDeep = normalizeScreenContext({ url: 'https://safe.example/page', elements: manyEls });
+  assert.equal(isSensitiveScreenContext(normalizedDeep), true, '>40th/zero-size manual_only element must still trigger sensitive gate');
+  assert.equal(isSensitiveScreenContext(normalizeScreenContext({ url: 'https://safe.example/page', sensitive: 'true' })), true);
+  // N2 regression: spinbutton & shipping must NOT false-trigger \bpin\b sensitive filter
+  const spinCtx = normalizeScreenContext({
+    url: 'https://shop.example/cart',
+    elements: [{ id: '#qty', label: '数量', role: 'spinbutton', autocomplete: 'shipping', x: 0.1, y: 0.1, w: 0.1, h: 0.05, risk: 'read' }],
+  });
+  assert.equal(isSensitiveScreenContext(spinCtx), false, 'spinbutton/shipping must not false-trigger pin filter');
+
+  // Annotation validation rejects out-of-bounds boxes without element match
+  assert.deepEqual(validateAndSnapAnnotations([{ kind: 'circle', x: 1.5, y: 0.2, w: 0.1, h: 0.1 }]), []);
+
+  // quiet_actions suppresses async_effect filler ack & running delegation injects steering note
+  let turn = 0;
+  const h = harness({
+    llm: () => {
+      turn++;
+      if (turn === 1) return llmTool('d_quiet', 'delegate_task', JSON.stringify({ objective: '整理本周销售报表' }));
+      return llmText('好的，我把报表范围改成华东区。');
+    },
+  });
+  t.after(() => h.session.close());
+
+  h.send({ action: 'session.update', session: { quiet_actions: true } });
+  h.asr.say('帮我整理本周销售报表', true);
+  await h.waitFor('session.delegation.created', 1);
+  await h.waitFor('response.ended', 1);
+  assert.equal(h.ttsRequests.length, 0, 'quiet_actions must suppress verbose async_effect filler ack');
+  assert.match(String(h.requests[0].messages[0].content), /安静干活/);
+
+  // User steers mid-task while delegation is still running -> system note exposes running task + revision guidance
+  h.asr.say('不对，只统计华东区就行', true);
+  await h.waitFor('response.audio.done', 1);
+  const secondMsgs = h.requests[1].messages.map((m: any) => String(m.content ?? '')).join('\n');
+  assert.match(secondMsgs, /当前正在执行的后台任务/);
+  assert.match(secondMsgs, /整理本周销售报表/);
+});
+
+test('simulated latency comparison verifies fast-control bypass and gated speculative overlap', async t => {
+  const prevFetch = globalThis.fetch;
+  t.after(() => { globalThis.fetch = prevFetch; });
+
+  const installSlowLlm = (llmDelayMs: number) => {
+    const { requests, ttsRequests } = mockFetch({
+      llm: () => llmText('明天北京多云转晴，最高二十二度。'),
+      ttsChunks: 2,
+      ttsDelayMs: 5,
+    });
+    const baseFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: any, init: any) => {
+      if (String(url).includes('/chat/completions')) await sleep(llmDelayMs);
+      return baseFetch(url, init);
+    }) as typeof fetch;
+    return { requests, ttsRequests };
+  };
+
+  // 1. Baseline normal LLM turn (simulated 220ms LLM TTFT)
+  installSlowLlm(220);
+  const baseAsr = new FakeAsr();
+  const baseEvents: any[] = [];
+  const baseSession = new RealtimeSession(
+    loadConfig({ VOLC_API_KEY: 'k', LIVE_LLM_API_KEY: 'k', LIVE_LLM_BASE_URL: 'https://llm.test', LIVE_LLM_MODEL: 'm', LIVE_USAGE_LOG: devNull }),
+    { sendJson: e => baseEvents.push(e), sendBinary: () => {}, close: () => {} },
+    { createAsr: () => baseAsr as any },
+  );
+  t.after(() => baseSession.close());
+  baseSession.onText(JSON.stringify({ action: 'attach_session' }));
+  baseAsr.say('明天北京天气怎么样', true);
+  await t.waitFor(() => assert.equal(baseEvents.filter(e => e.action === 'response.audio.done').length, 1));
+  const baselineMs = baseEvents.find(e => e.action === 'response.audio.first').data.firstAudioFromAsrFinalMs;
+  baseSession.onText(JSON.stringify({ action: 'playback.completed', ...baseEvents.find(e => e.action === 'response.audio.done').data }));
+
+  // 2. Zero-LLM fast control under the same 220ms LLM latency
+  baseAsr.say('大声一点', true);
+  await t.waitFor(() => assert.equal(baseEvents.filter(e => e.action === 'response.audio.first').length, 2));
+  const fastControlMs = baseEvents.filter(e => e.action === 'response.audio.first')[1].data.firstAudioFromAsrFinalMs;
+
+  // 3. Output-gated speculative turn overlapping 220ms LLM TTFT with a 280ms ASR endpoint pause
+  installSlowLlm(220);
+  const specAsr = new FakeAsr();
+  const specEvents: any[] = [];
+  const specSession = new RealtimeSession(
+    loadConfig({
+      VOLC_API_KEY: 'k', LIVE_LLM_API_KEY: 'k', LIVE_LLM_BASE_URL: 'https://llm.test', LIVE_LLM_MODEL: 'm', LIVE_USAGE_LOG: devNull,
+      LIVE_SPECULATIVE_MODE: 'gated', LIVE_SPECULATIVE_STABLE_MS: '40',
+    }),
+    { sendJson: e => specEvents.push(e), sendBinary: () => {}, close: () => {} },
+    { createAsr: () => specAsr as any },
+  );
+  t.after(() => specSession.close());
+  specSession.onText(JSON.stringify({ action: 'attach_session' }));
+  specAsr.say('明天北京天气怎么样', false);
+  await sleep(280); // simulates user pause before ASR endpoint finalises
+  assert.equal(specEvents.filter(e => e.action === 'response.audio.first').length, 0, 'zero audio leaks before final');
+  specAsr.say('明天北京天气怎么样', true);
+  await t.waitFor(() => assert.equal(specEvents.filter(e => e.action === 'response.audio.first').length, 1));
+  const specFirst = specEvents.find(e => e.action === 'response.audio.first').data;
+  const specMs = specFirst.firstAudioFromAsrFinalMs;
+
+  assert.equal(specFirst.speculative, 'hit');
+  assert.ok(baselineMs >= 200, `expected baseline >= 200ms, got ${baselineMs}`);
+  assert.ok(fastControlMs < 100, `expected fastControl (${fastControlMs}ms) < 100ms vs baseline (${baselineMs}ms)`);
+  assert.ok(specMs < 100, `expected speculative hit (${specMs}ms) < 100ms vs baseline (${baselineMs}ms)`);
+});
+
+test('review regressions: partial pause never deadlocks, gated speculation yields to running delegations, vision aborts on page change & bills cost, and trial mode gates extensions', async t => {
+  // 1. Partial "暂停" followed by empty final must NOT lock manualPaused permanently
+  await t.test('partial pause soft-holds only and recovers automatically on empty final', async t => {
+    const h = harness({ llm: () => llmText('这是一段用于验证局部暂停后自动恢复的测试语音内容。'), ttsChunks: 8, ttsDelayMs: 5 });
+    t.after(() => h.session.close());
+    h.asr.say('请开始讲', true);
+    await h.waitFor('response.audio.started', 1);
+    h.asr.say('暂停', false); // partial only
+    h.asr.say('', true);      // empty final (false trigger)
+    const done = await h.waitFor('response.audio.done', 1, 2500);
+    assert.equal(done.length, 1, 'run must resume after temporary HOLD_MS instead of deadlocking forever');
+  });
+
+  // 2. Gated speculation does NOT drop steering note when a delegation is running, and promoted hit moves tokens to llmPrompt
+  await t.test('gated speculation skips when delegation is running and promotes token accounting on hit', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'vivic-spec-meter-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const usageLog = join(dir, 'usage.jsonl');
+    let reqIdx = 0;
+    const h = harness({
+      llm: () => {
+        reqIdx++;
+        if (reqIdx === 1) {
+          return [
+            `data: ${JSON.stringify({ usage: { prompt_tokens: 900, prompt_cache_hit_tokens: 500, completion_tokens: 18 } })}\n\n`,
+            ...llmTool('d_spec', 'delegate_task', JSON.stringify({ objective: '查上海酒店' }), '好的，后台正在查上海酒店。'),
+          ];
+        }
+        return [
+          `data: ${JSON.stringify({ usage: { prompt_tokens: 1000, prompt_cache_hit_tokens: 800, completion_tokens: 15 } })}\n\n`,
+          ...llmText('好的，我改为帮你查杭州酒店。'),
+        ];
+      },
+    }, { env: { LIVE_SPECULATIVE_MODE: 'gated', LIVE_SPECULATIVE_STABLE_MS: '30', LIVE_USAGE_LOG: usageLog } });
+    t.after(() => h.session.close());
+
+    // Turn 1: gated hit -> promotes tokens into llmPrompt!
+    h.asr.say('帮我查上海酒店', false);
+    await sleep(80);
+    h.asr.say('帮我查上海酒店', true);
+    await h.waitFor('session.delegation.created', 1);
+    await h.waitFor('response.audio.done', 1);
+    h.send({ action: 'playback.completed', ...h.find('response.audio.done')[0].data });
+
+    // Turn 2 while delegation is running: gated speculation must NOT run without steering note!
+    h.asr.say('改查杭州的酒店', false);
+    await sleep(80);
+    assert.equal(h.requests.length, 1, 'must not launch gated speculation while delegation is running');
+    h.asr.say('改查杭州的酒店', true);
+    await h.waitFor('response.audio.done', 2);
+    const secondPrompt = h.requests[1].messages.map((m: any) => String(m.content ?? '')).join('\n');
+    assert.match(secondPrompt, /当前正在执行的后台任务/, 'steering note must remain intact');
+
+    h.session.close();
+    const usage = await t.waitFor(async () => JSON.parse(await readFile(usageLog, 'utf8')));
+    assert.equal(usage.speculativeHits, 1);
+    assert.equal(usage.llmPrompt, 1900, 'promoted speculative hit tokens must count in llmPrompt');
+    assert.equal(usage.llmCached, 1300);
+    assert.equal(usage.speculativeLlmPrompt, 0);
+  });
+
+  // 3. In-flight look_screen aborts on page change & cloud vision bills LIVE_VISION_COST_YUAN_PER_CALL
+  await t.test('in-flight look_screen aborts on navigation and meters configured per-call vision cost', async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'vivic-vision-bill-'));
+    t.after(() => rm(dir, { recursive: true, force: true }));
+    const usageLog = join(dir, 'usage.jsonl');
+    mockFetch({
+      llm: body => body.messages.some((m: any) => m.role === 'tool')
+        ? llmText('好的。')
+        : llmTool('look_abort', 'look_screen', JSON.stringify({ question: '按钮在哪', source: 'screen' })),
+    });
+    const events: any[] = [];
+    const asr = new FakeAsr();
+    let seenSignal: AbortSignal | undefined;
+    const cfg = loadConfig({
+      VOLC_API_KEY: 'k', LIVE_LLM_API_KEY: 'k', LIVE_LLM_BASE_URL: 'https://llm.test', LIVE_LLM_MODEL: 'm', LIVE_USAGE_LOG: usageLog,
+      LIVE_VISION_BASE_URL: 'https://vision.example.com/v1', LIVE_VISION_MODEL: 'vl-fast', LIVE_VISION_COST_YUAN_PER_CALL: '0.015',
+    });
+    const session = new RealtimeSession(cfg, {
+      sendJson: e => events.push(e), sendBinary: () => {}, close: () => {},
+    }, {
+      createAsr: () => asr as any,
+      visionProvider: async req => {
+        seenSignal = req.signal;
+        await sleep(200);
+        return { summary: '旧页面按钮', annotations: [{ kind: 'circle', x: 0.1, y: 0.1, w: 0.1, h: 0.1, label: '旧按钮' }] };
+      },
+    });
+    t.after(() => session.close());
+
+    session.onText(JSON.stringify({ action: 'attach_session' }));
+    session.onText(JSON.stringify({ action: 'media.mode', binary_protocol: 'tagged-v1' }));
+    session.onText(JSON.stringify({ action: 'video.state', source: 'screen', enabled: true }));
+    session.onText(JSON.stringify({ action: 'client_context.update', context: { screen: { url: 'https://app.example/a', title: 'A' } } }));
+    session.onBinary(Buffer.concat([Buffer.from([0x02]), VALID_JPEG]));
+
+    asr.say('按钮在哪里', true);
+    await t.waitFor(() => assert.ok(seenSignal));
+    // User navigates to a different page while vision is still in flight -> must abort & emit zero stale overlays!
+    session.onText(JSON.stringify({ action: 'client_context.update', context: { screen: { url: 'https://app.example/b', title: 'B' } } }));
+    assert.equal(seenSignal!.aborted, true, 'page navigation must abort in-flight look_screen');
+    await sleep(250);
+    assert.equal(events.filter(e => e.action === 'response.overlay').length, 0, 'aborted look_screen must emit zero stale overlays');
+    assert.ok(session.settledCost() >= 0.015, 'vision per-call cost must be included in settledCost');
+
+    session.close();
+    const usage = await t.waitFor(async () => JSON.parse(await readFile(usageLog, 'utf8')));
+    assert.equal(usage.visionCalls, 1);
+    assert.equal(usage.costYuan.vision, 0.015);
+  });
+
+  // 4. Trial mode rejects client-enabled speculative / preheat and custom volume tool yields fast control
+  await t.test('trial mode gates speculative/preheat and client volume tool is not hijacked by fast controls', async t => {
+    mockFetch({ llm: () => llmText('好的，我调用你的音量工具。') });
+    const events: any[] = [];
+    const asr = new FakeAsr();
+    const cfg = loadConfig({ VOLC_API_KEY: 'k', LIVE_LLM_API_KEY: 'k', LIVE_LLM_BASE_URL: 'https://llm.test', LIVE_LLM_MODEL: 'm', LIVE_USAGE_LOG: devNull });
+    const trialSession = new RealtimeSession(cfg, { sendJson: e => events.push(e), sendBinary: () => {}, close: () => {} }, { createAsr: () => asr as any, mode: 'website_trial' });
+    t.after(() => trialSession.close());
+    trialSession.onText(JSON.stringify({ action: 'attach_session' }));
+    trialSession.onText(JSON.stringify({ action: 'session.update', session: { speculative: 'gated' } }));
+    assert.ok(events.some(e => e.action === 'session.updated' && /full mode/.test(String(e.data.error))), 'trial mode must reject gated speculation');
+
+    // Trial session rejects video.state and speculative
+    trialSession.onText(JSON.stringify({ action: 'video.state', source: 'screen', enabled: true }));
+    assert.ok(events.some(e => e.action === 'error' && e.data?.error?.code === 'invalid_public_request'), 'trial mode must reject video.state');
+
+    // Full session with client-registered set_volume tool -> must route "大声点" to LLM instead of fast control,
+    // while an unrelated `translate_text` tool must NOT disable speed fast controls!
+    const h = harness({ llm: () => llmText('已调用自定义音量工具。') });
+    t.after(() => h.session.close());
+    h.send({
+      action: 'session.update',
+      session: {
+        tools: [
+          { name: 'set_volume', description: '调音量', parameters: { type: 'object', properties: {} } },
+          { name: 'translate_text', description: '翻译', parameters: { type: 'object', properties: {} } },
+        ],
+      },
+    });
+    h.asr.say('大声点', true);
+    await h.waitFor('response.audio.done', 1);
+    assert.equal(h.requests.length, 1, 'client-registered set_volume tool must not be hijacked by built-in fast control');
+    assert.equal(h.find('control.executed').length, 0);
+    h.send({ action: 'playback.completed', ...h.find('response.audio.done')[0].data });
+    h.asr.say('说快点', true);
+    await h.waitFor('response.audio.done', 2);
+    assert.equal(h.requests.length, 1, 'translate_text must not disable built-in speed fast control');
+    assert.ok(h.find('control.executed').some(e => e.data.intent === 'speed_up'));
+  });
+
+  // 5. DeepSeek Flash vision shortcut reuses DEEPSEEK_API_KEY, disables thinking, and DeepSeek ASR emits partials when speculative is active
+  await t.test('LIVE_VISION_PROVIDER=deepseek reuses DeepSeek key with thinking disabled, and DeepSeek ASR enables partials for speculation', async t => {
+    const cfg = loadConfig({
+      DEEPSEEK_API_KEY: 'ds-key', VOLC_API_KEY: 'v-key', LIVE_VISION_PROVIDER: 'deepseek', LIVE_USAGE_LOG: devNull,
+    });
+    assert.equal(cfg.vision?.baseUrl, 'https://api.deepseek.com');
+    assert.equal(cfg.vision?.model, 'deepseek-flash');
+    assert.equal(cfg.vision?.apiKey, 'ds-key');
+    assert.equal(cfg.vision?.costYuanPerCall, 0.002);
+
+    assert.throws(() => loadConfig({
+      LIVE_LLM_PROFILE: 'sglang', LIVE_VISION_PROVIDER: 'deepseek',
+    }), /离线模式下不允许/);
+
+    let sentBody: any;
+    const provider = createOpenAiVisionProvider(cfg.vision!, (async (_url: any, init: any) => {
+      sentBody = JSON.parse(init.body);
+      return new Response(JSON.stringify({
+        choices: [{ message: { content: JSON.stringify({ summary: '首页顶部有搜索框', annotations: [] }) } }],
+        usage: { prompt_tokens: 210, completion_tokens: 18 },
+      }), { status: 200 });
+    }) as typeof fetch);
+    const out = await provider({
+      question: '有什么内容', source: 'screen', frameSeq: 1, jpegBase64: VALID_JPEG.toString('base64'),
+      url: 'https://example.com', title: '首页', elements: [], activeOverlays: [], annotate: true,
+      signal: AbortSignal.timeout(5000),
+    });
+    assert.deepEqual(sentBody.thinking, { type: 'disabled' });
+    assert.equal(out.summary, '首页顶部有搜索框');
+    assert.equal(out.usage?.promptTokens, 210);
+
+    // DeepSeekChunkedAsr enables interim partials when LIVE_SPECULATIVE_MODE=gated
+    let capturedAsr: DeepSeekChunkedAsr | undefined;
+    const asrCfg = loadConfig({
+      DEEPSEEK_API_KEY: 'ds-key', VOLC_API_KEY: 'v-key', LIVE_ASR_PROVIDER: 'deepseek',
+      LIVE_SPECULATIVE_MODE: 'gated', LIVE_USAGE_LOG: devNull,
+    });
+    const dsSession = new RealtimeSession(asrCfg, { sendJson: () => {}, sendBinary: () => {}, close: () => {} }, {
+      createAsr: c => {
+        capturedAsr = new DeepSeekChunkedAsr({ apiKey: 'ds-key', endWindowMs: c.endWindowMs });
+        return capturedAsr;
+      },
+    });
+    t.after(() => dsSession.close());
+    dsSession.onText(JSON.stringify({ action: 'attach_session' }));
+    assert.equal(capturedAsr?.partialsWanted(), true, 'DeepSeek ASR must emit partials when gated speculation is active');
+    dsSession.onText(JSON.stringify({ action: 'session.update', session: { speculative: 'off' } }));
+    assert.equal(capturedAsr?.partialsWanted(), false, 'DeepSeek ASR disables idle partials when speculation turns off');
+  });
+});
