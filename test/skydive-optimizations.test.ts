@@ -4,7 +4,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { devNull } from 'node:os';
-import { classifyFastControl, isSpeculativeMatch } from '../src/controls.ts';
+import { classifyFastControl, isFastControlPrefix, isSpeculativeMatch } from '../src/controls.ts';
 import { loadConfig } from '../src/config.ts';
 import { RealtimeSession } from '../src/session.ts';
 import { createOpenAiVisionProvider, isSensitiveScreenContext, normalizeScreenContext, sanitizeUrlForVision, validateAndSnapAnnotations, VisionFrameStore } from '../src/vision.ts';
@@ -119,7 +119,15 @@ test('zero-LLM fast controls adjust volume/speed, pause/resume playback, cancel 
   h.asr.say('帮我查一下竞品价格', true); // triggers LLM + delegation d1 + long speech
   await h.waitFor('response.audio.started', 3);
   assert.equal(h.requests.length, 1);
-  // Mid-speech volume up flushes old buffer and immediately re-synthesizes unheard tail louder with 0 extra LLM calls!
+  // Streaming mid-word partials ("暂停一", "大声一", "说快一") stay on soft-hold instead of prematurely killing the run!
+  assert.equal(isFastControlPrefix('暂停一'), true);
+  assert.equal(isFastControlPrefix('大声一'), true);
+  assert.equal(isFastControlPrefix('你说话快一'), true);
+  assert.equal(isFastControlPrefix('等一下'), false);
+  assert.equal(isFastControlPrefix('暂停一下，我要问别的事'), false);
+
+  // Mid-speech volume up with realistic streaming partial "再大声一" must NOT prematurely interrupt run!
+  h.asr.say('再大声一', false);
   h.asr.say('再大声点', true);
   const inPlaceVol = h.find('control.executed').find(e => e.data.intent === 'volume_up' && e.data.in_place === true);
   assert.ok(inPlaceVol, 'volume adjustment during active speech must execute immediately');
@@ -129,7 +137,8 @@ test('zero-LLM fast controls adjust volume/speed, pause/resume playback, cancel 
   await h.waitFor('response.audio.started', 4);
   assert.equal(h.requests.length, 1, 're-speaking louder tail must bypass LLM');
 
-  // Pause mid-speech: immediately sends response.audio.stop(paused) to silence browser & freezes audio until resume!
+  // Pause mid-speech with realistic streaming partial "暂停一" -> final "暂停一下":
+  h.asr.say('暂停一', false);
   h.asr.say('暂停一下', true);
   await sleep(60);
   const pausedCtrl = h.find('control.executed').find(e => e.data.intent === 'pause_output');

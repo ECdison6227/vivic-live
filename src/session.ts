@@ -21,7 +21,7 @@ import { randomUUID, createHash } from 'node:crypto';
 import { appendFile, mkdir } from 'node:fs/promises';
 import { dirname } from 'node:path';
 import { ASR_PROVIDERS, isLocalOrPrivateUrl, isLoopbackUrl, type AsrProvider, type Config, type SpeculativeMode } from './config.ts';
-import { classifyFastControl, isSpeculativeMatch, type FastControlIntent, type FastControlMode } from './controls.ts';
+import { classifyFastControl, isFastControlPrefix, isSpeculativeMatch, type FastControlIntent, type FastControlMode } from './controls.ts';
 import { meetingSummaryMessages, minutesCards } from './meeting.ts';
 import {
   createOpenAiVisionProvider, isSensitiveScreenContext, LOOK_SCREEN_TOOL, normalizeScreenContext,
@@ -1320,10 +1320,14 @@ export class RealtimeSession {
         const decision = audible ? bargeIn(text, recent, false) : (isBackchannel(text) ? 'wait' : 'interrupt');
         if (decision === 'interrupt') {
           const fastHint = this.classifyCurrentFastControl(text, audible, this.hasPausedResume());
-          // Partial pause/volume/speed ONLY soft-holds temporarily (HOLD_MS), never permanently locks!
+          const partialControlPrefix = this.fastControls !== 'off' && !this.meeting
+            && isFastControlPrefix(text, [this.persona.name, ...(this.persona.aliases ?? [])]);
+          // Partial pause/volume/speed (including mid-word prefixes like "暂停一"/"大声一"/"说快一")
+          // ONLY soft-hold temporarily (HOLD_MS) so final can cleanly pause or reconfigure the active run!
           if ((fastHint === 'pause_output' && audible)
             || fastHint === 'volume_up' || fastHint === 'volume_down'
-            || fastHint === 'speed_up' || fastHint === 'speed_down' || fastHint === 'speed_reset') {
+            || fastHint === 'speed_up' || fastHint === 'speed_down' || fastHint === 'speed_reset'
+            || (audible && partialControlPrefix)) {
             this.hold(run, false);
           } else {
             this.interrupt(run, 'user_speech');

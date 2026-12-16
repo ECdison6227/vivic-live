@@ -205,6 +205,36 @@ export function classifyFastControl(
   return null;
 }
 
+const STREAM_HOLD_SETS = [PAUSE_OUTPUT, VOLUME_UP, VOLUME_DOWN, SPEED_UP, SPEED_DOWN, SPEED_RESET] as const;
+
+/**
+ * True while a streaming ASR partial is still a valid prefix of a pause/volume/speed fast control
+ * (e.g. "暂停一", "大声一", "说快一", "声音大一"), so the session holds playback softly instead of
+ * prematurely destroying the active run before the final utterance arrives.
+ */
+export function isFastControlPrefix(text: string, personaNames: readonly string[] = []): boolean {
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  const withoutEdgePunct = stripLeadingPersona(
+    trimmed.replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, ''),
+    personaNames,
+  );
+  if (!withoutEdgePunct || INNER_CLAUSE_RE.test(withoutEdgePunct)) return false;
+  let s = withoutEdgePunct.toLowerCase().replace(/\s+/g, ' ');
+  for (let i = 0; i < 4; i++) {
+    const next = s.replace(LEAD_FILLER_ZH, '').replace(LEAD_FILLER_EN, '').trim();
+    if (!next || next === s) break;
+    s = next;
+  }
+  if (!s || s.length > 16) return false;
+  for (const set of STREAM_HOLD_SETS) {
+    for (const phrase of set) {
+      if (phrase.startsWith(s)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * Checks whether an ASR final transcript is close enough to the speculative partial
  * to promote a gated speculative response without losing user intent.
