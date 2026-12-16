@@ -401,6 +401,9 @@ export class RealtimeSession {
   private userSpeaking = false;
   private speechStartedAt = 0;
   private lastLoudAt = 0;
+  private sawMicAudio = false;
+  private consecutiveVoiceFrames = 0;
+  private lastBargeVoiceAt = 0;
   private lastSpeechStoppedAt = 0;
   private lastBargeTriggerAt = 0;
   private lastPartialAt = 0;
@@ -416,6 +419,7 @@ export class RealtimeSession {
   private lastPrefillBasisNorm = '';
   private contextEpoch = 0;
   private pausedResume: { text: string; at: number; sourceRunId: string } | null = null;
+  private recentInterrupted: { remainder: string; at: number; runId: string } | null = null;
   private quietActions = false;
   private cloudPreheat: boolean;
   private readonly vision = new VisionFrameStore();
@@ -632,7 +636,17 @@ export class RealtimeSession {
     this.asr?.push(pcm);
     if (this.closed) return;
     const energy = this.micEnabled ? rms(pcm) : 0;
-    if (energy >= 0.02) this.lastLoudAt = Date.now();
+    this.sawMicAudio = true;
+    const nowMs = Date.now();
+    if (energy >= 0.025) this.lastLoudAt = nowMs;
+    // Require sustained speech-level energy (>0.036 across >=3 frames / >=60ms) to allow barge-in,
+    // filtering out brief desk clicks, mouse taps, breathing, and faint speaker bleed.
+    if (energy > 0.036) {
+      this.consecutiveVoiceFrames += Math.max(1, Math.round(pcm.length / 640));
+      if (this.consecutiveVoiceFrames >= 3) this.lastBargeVoiceAt = nowMs;
+    } else {
+      this.consecutiveVoiceFrames = 0;
+    }
     const event = this.vad.step(energy, pcm.length / 32);
     if (event === 'start') {
       if (collect) {
@@ -686,6 +700,7 @@ export class RealtimeSession {
     this.visionAbort?.abort('session_closed');
     this.cancelSpeculative('session_closed', false);
     this.pausedResume = null;
+    this.recentInterrupted = null;
     this.vision.clearAll();
     this.cleanVoiceSamples = [];
     this.resetUtteranceCapture();
@@ -1225,7 +1240,11 @@ export class RealtimeSession {
     this.cancelSpeculative('speech_resumed', true);
     this.emit('input.speech.started', {});
     const run = this.current;
-    if (run && (run.phase === 'speaking' || run.phase === 'draining')) this.hold(run);
+    // Only soft-pause active speech when real sustained voice energy (>0.036) arrived, not tiny room noises.
+    if (run && (run.phase === 'speaking' || run.phase === 'draining')
+      && Date.now() - this.lastBargeVoiceAt <= 300) {
+      this.hold(run);
+    }
     if (this.pendingFarewell) this.pauseFarewellForSpeech();
   }
 
@@ -1317,9 +1336,14 @@ export class RealtimeSession {
       this.lastPartialAt = Date.now();
       this.emit('input.transcript.updated', { text });
       if (run) {
-        const decision = audible ? bargeIn(text, recent, false) : (isBackchannel(text) ? 'wait' : 'interrupt');
+        // While assistant audio is playing, require 3+ CJK chars on non-STOP partials (still instant on STOP words!)
+        // and require real voice-level mic energy (filtering out tiny clicks/breath/faint bleed on live mics).
+        const quietMic = audible && this.sawMicAudio && (Date.now() - this.lastBargeVoiceAt > 1500);
+        const decision = audible
+          ? (quietMic ? 'wait' : bargeIn(text, recent, false, 3))
+          : (isBackchannel(text) ? 'wait' : 'interrupt');
         if (decision === 'interrupt') {
-          const fastHint = this.classifyCurrentFastControl(text, audible, this.hasPausedResume());
+          const fastHint = this.classifyCurrentFastControl(text, audible, this.hasPausedResume(), audible);
           const partialControlPrefix = this.fastControls !== 'off' && !this.meeting
             && isFastControlPrefix(text, [this.persona.name, ...(this.persona.aliases ?? [])]);
           // Partial pause/volume/speed (including mid-word prefixes like "暂停一"/"大声一"/"说快一")
@@ -1345,11 +1369,33 @@ export class RealtimeSession {
     clearTimeout(this.speculativeTimer);
     this.speculativeTimer = undefined;
     this.lastPartialText = '';
-    const fastIntent = this.classifyCurrentFastControl(text, audible, this.hasPausedResume());
-    if (fastIntent === 'pause_output' && run && audible) {
+    // Drop short phantom ASCII/noise finals (e.g. Bailian "So."/"You.") when mic had zero speech-level energy.
+    const normFinal = normalize(text);
+    if (this.sawMicAudio && Date.now() - this.lastBargeVoiceAt > 2000
+      && (/^[a-z0-9]{1,3}$/i.test(normFinal) || isBackchannel(text))) {
+      this.resetUtteranceCapture();
+      if (run) this.release(run);
+      return;
+    }
+    const recentlySpoke = audible
+      || (this.recentInterrupted !== null && finalAt - this.recentInterrupted.at <= 4000)
+      || (this.lastAudioEnd > 0 && finalAt - this.lastAudioEnd <= 6000);
+    const fastIntent = this.classifyCurrentFastControl(text, audible, this.hasPausedResume(), recentlySpoke);
+    if (fastIntent === 'pause_output') {
       this.cancelSpeculative('fast_control', false);
       this.resetUtteranceCapture();
-      this.pauseActiveRun(run, text);
+      if (run && audible) {
+        this.pauseActiveRun(run, text);
+      } else {
+        // Assistant was just interrupted or just finished speaking: stay 100% silent — NEVER talk back!
+        const recent = this.recentInterrupted && finalAt - this.recentInterrupted.at <= 4000 ? this.recentInterrupted : null;
+        this.recentInterrupted = null;
+        if (recent?.remainder) {
+          this.pausedResume = { text: recent.remainder, at: finalAt, sourceRunId: recent.runId };
+        }
+        this.usage.fastControls++;
+        this.emit('control.executed', { intent: 'pause_output', text, buffered_chars: this.pausedResume?.text.length ?? 0 });
+      }
       return;
     }
     if (fastIntent === 'resume_output' && this.hasPausedResume()) {
@@ -1401,10 +1447,11 @@ export class RealtimeSession {
     return [...this.delegations.entries()].filter(([, d]) => d.status === 'running').map(([id]) => id);
   }
 
-  private classifyCurrentFastControl(text: string, speaking: boolean, paused: boolean): FastControlIntent | null {
+  private classifyCurrentFastControl(text: string, speaking: boolean, paused: boolean, recentlySpoke = false): FastControlIntent | null {
     if (this.fastControls === 'off' || this.meeting) return null;
     const intent = classifyFastControl(text, {
       speaking,
+      recentlySpoke,
       paused,
       runningDelegations: this.runningDelegationIds().length,
       autoEndCall: this.autoEndCall,
@@ -2842,8 +2889,11 @@ export class RealtimeSession {
       this.stopRun(run, reason);
       return;
     }
+    const { heard, remainder } = this.unheardTail(run);
+    if (reason === 'user_speech' && remainder) {
+      this.recentInterrupted = { remainder, at: Date.now(), runId: run.id };
+    }
     const played = this.playedMs(run);
-    const heard = this.heardText(run, played);
     this.consumeInterruptedAnnouncements(run);
     if (run.announcing) {
       for (const id of run.announcing) {

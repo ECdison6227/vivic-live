@@ -6,7 +6,8 @@
 export type BargeDecision = 'interrupt' | 'ignore' | 'wait';
 
 const STOP = /^(停|停下|停一下|停止|别说了|别念了|闭嘴|安静|打住|慢着|等一下|等等|等会|先等|先别|先停|暂停|不对|不是|错了|shut up|stop|quiet|enough|hold on|pause|wait)/i;
-const BACKCHANNEL = /^(嗯+|嗯嗯|哦+|噢+|啊+|呃+|额+|好+|好的|行|对+|对对|是+|是的|没错|明白|了解|知道了|ok|okay|yes|yeah|uh huh|mm+|hmm+|right|sure|got it)$/i;
+const BACKCHANNEL = /^(嗯+|嗯嗯|嗯哼|哦+|噢+|啊+|呃+|额+|哎+|唉+|咦+|嘿+|哈+|哈哈|呵+|呵呵|咳+|嘶+|哼+|哇+|喂+|诶+|欸+|好+|好的|行|对+|对对|是+|是的|没错|明白|了解|知道了|ok|okay|yes|yeah|uh|um|ah|oh|eh|uh huh|mm+|mhm|hmm+|ha+|haha|right|sure|got it)$/i;
+const PURE_ASCII_NOISE = /^[a-z0-9]+$/i;
 
 const PUNCT = /[\s\p{P}\p{S}]/gu;
 export const normalize = (text: string) => text.toLowerCase().replace(PUNCT, '');
@@ -54,6 +55,9 @@ export function bargeIn(text: string, recent: string | null, final: boolean, min
   if (isStopWord(text) && !echoed) return 'interrupt';
   if (looksLikeSelfEcho(text, recent)) return 'ignore';
   if (isBackchannel(text)) return final ? 'ignore' : 'wait';
+  // Streaming multilingual ASR (e.g. Bailian) often hallucinates short 2-4 letter ASCII syllables
+  // ("So", "You", "Two", "It") on tiny breath/room noise. Never interrupt on non-STOP short ASCII partials.
+  if (!final && PURE_ASCII_NOISE.test(t) && t.length < 6 && !/\s/.test(text.trim())) return 'wait';
   if (t.length >= minChars) return 'interrupt';
   return final ? 'ignore' : 'wait';
 }

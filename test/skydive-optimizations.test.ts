@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { devNull } from 'node:os';
 import { classifyFastControl, isFastControlPrefix, isSpeculativeMatch } from '../src/controls.ts';
+import { bargeIn } from '../src/turn.ts';
 import { loadConfig } from '../src/config.ts';
 import { RealtimeSession } from '../src/session.ts';
 import { createOpenAiVisionProvider, isSensitiveScreenContext, normalizeScreenContext, sanitizeUrlForVision, validateAndSnapAnnotations, VisionFrameStore } from '../src/vision.ts';
@@ -804,5 +805,42 @@ test('review regressions: partial pause never deadlocks, gated speculation yield
     await qh.waitFor('response.audio.done', 1);
     assert.equal(qh.requests.length, 1, 'speculative hit reuses the draft cleanly');
     assert.equal(qh.find('response.audio.first')[0].data.speculative, 'hit');
+  });
+
+  // 6. Anti-noise barge-in & silent pause regressions (from real live mic testing)
+  await t.test('phantom ASCII partials & faint room noise never falsely interrupt, and pause stays 100% silent even right after speech', async t => {
+    // Phantom short ASCII syllables ("So", "You", "Two") and filler noises must NOT interrupt on partials
+    for (const noise of ['So', 'You', 'Two', 'Oh', 'Ha', '呃', '咳', '哈哈']) {
+      assert.equal(bargeIn(noise, '欢迎来到展厅', false), 'wait', `phantom partial "${noise}" must not interrupt`);
+    }
+    assert.equal(bargeIn('stop', '欢迎来到展厅', false), 'interrupt');
+    assert.equal(bargeIn('等一下', '欢迎来到展厅', false), 'interrupt');
+
+    const h = harness({ llm: () => llmText('欢迎来到泉州宋代海船博物馆，这艘宋代古船距今已有七百多年历史，保存非常完整。'), ttsChunks: 12, ttsDelayMs: 5 });
+    t.after(() => h.session.close());
+    h.asr.say('介绍一下海船', true);
+    await h.waitFor('response.audio.started', 1);
+
+    // Faint ambient noise (rms ~0.012) + phantom partial "You" or 2-char partial "这个" must NOT kill playback!
+    const faintNoise = Buffer.alloc(640);
+    for (let i = 0; i < 320; i++) faintNoise.writeInt16LE(i % 2 === 0 ? 400 : -400, i * 2);
+    h.session.onBinary(faintNoise);
+    h.asr.say('You', false);
+    h.asr.say('这个', false);
+    assert.equal(h.find('response.interrupted').length, 0, 'faint noise + phantom partial must not interrupt');
+
+    // Even if a prior partial interrupted playback, final "暂停一下" must stay 100% SILENT (0 extra LLM calls!) and allow "继续说"
+    h.session.onBinary(loudPcm(160));
+    h.asr.say('我要说点别的', false); // interrupts run, saving remainder in recentInterrupted
+    await h.waitFor('response.interrupted', 1);
+    const reqsBeforePause = h.requests.length;
+    h.asr.say('暂停一下', true);
+    await sleep(60);
+    assert.equal(h.requests.length, reqsBeforePause, '"暂停一下" must NEVER trigger an LLM reply');
+    assert.ok(h.find('control.executed').some(e => e.data.intent === 'pause_output'));
+    // Saying "继续说" resumes the saved remainder cleanly with 0 LLM calls!
+    h.asr.say('继续说', true);
+    await h.waitFor('response.audio.started', 2);
+    assert.equal(h.requests.length, reqsBeforePause, '"继续说" after paused interruption must resume without LLM');
   });
 });

@@ -25,6 +25,8 @@ export type FastControlIntent =
 
 export interface FastControlState {
   speaking: boolean;
+  /** True when the assistant was speaking within the last few seconds (prevents "暂停一下" from talking back). */
+  recentlySpoke?: boolean;
   paused: boolean;
   runningDelegations: number;
   autoEndCall: boolean;
@@ -78,7 +80,8 @@ const SPEED_RESET = new Set([
 
 const PAUSE_OUTPUT = new Set([
   '暂停', '暂停下', '暂停一下', '暂停一会', '暂停一会儿', '先暂停', '先暂停下', '先暂停一下', '暂停播放',
-  'pause', 'pause playback',
+  '别说了', '别念了', '先别说了', '先别念了', '闭嘴', '安静', '先停一下',
+  'pause', 'pause playback', 'be quiet', 'shut up',
 ]);
 
 const RESUME_OUTPUT = new Set([
@@ -196,7 +199,7 @@ export function classifyFastControl(
   if (SPEED_DOWN.has(cleaned)) return 'speed_down';
   if (SPEED_RESET.has(cleaned)) return 'speed_reset';
 
-  if (state.speaking && PAUSE_OUTPUT.has(cleaned)) return 'pause_output';
+  if ((state.speaking || state.recentlySpoke) && PAUSE_OUTPUT.has(cleaned)) return 'pause_output';
   if (state.paused && RESUME_OUTPUT.has(cleaned)) return 'resume_output';
   if (state.runningDelegations === 1 && CANCEL_TASK.has(cleaned)) return 'cancel_task';
   if (mode === 'all' && state.autoEndCall && state.runningDelegations === 0 && FAREWELL.has(cleaned)) {
