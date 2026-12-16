@@ -28,6 +28,10 @@ function silentPcm(ms: number): Buffer {
 test('classifyFastControl matches deterministic Chinese/English commands and strictly rejects task sentences and high-risk approvals', () => {
   const base = { speaking: false, paused: false, runningDelegations: 0, autoEndCall: true, personaNames: ['小V'] };
   assert.equal(classifyFastControl('大声点', base), 'volume_up');
+  assert.equal(classifyFastControl('再大声一点儿', base), 'volume_up');
+  assert.equal(classifyFastControl('声音再大一点', base), 'volume_up');
+  assert.equal(classifyFastControl('你说话快一点', base), 'speed_up');
+  assert.equal(classifyFastControl('再快点儿', base), 'speed_up');
   assert.equal(classifyFastControl('小V，大声点', base), 'volume_up');
   assert.equal(classifyFastControl('小V，不对', base), null);
   assert.equal(classifyFastControl('小V，大声点，然后查天气', base), null);
@@ -40,12 +44,14 @@ test('classifyFastControl matches deterministic Chinese/English commands and str
   // State-gated intents
   assert.equal(classifyFastControl('暂停一下', base), null);
   assert.equal(classifyFastControl('暂停一下', { ...base, speaking: true }), 'pause_output');
+  assert.equal(classifyFastControl('暂停一会儿', { ...base, speaking: true }), 'pause_output');
   // Standard barge-in stop words must NOT be hijacked as soft pause_output
   for (const bargeWord of ['停一下', '等一下', '先别说', 'hold on', 'wait a sec']) {
     assert.equal(classifyFastControl(bargeWord, { ...base, speaking: true }, 'all'), null, bargeWord);
   }
   assert.equal(classifyFastControl('继续说', { ...base, paused: false }), null);
   assert.equal(classifyFastControl('继续说', { ...base, paused: true }), 'resume_output');
+  assert.equal(classifyFastControl('继续往下讲', { ...base, paused: true }), 'resume_output');
   assert.equal(classifyFastControl('取消任务', base), null);
   assert.equal(classifyFastControl('取消任务', { ...base, runningDelegations: 1 }), 'cancel_task');
   assert.equal(classifyFastControl('取消任务', { ...base, runningDelegations: 2 }), null);
@@ -85,50 +91,57 @@ test('isSpeculativeMatch tolerates trailing modal particles while rejecting sema
 
 test('zero-LLM fast controls adjust volume/speed, pause/resume playback, cancel single delegation, and support opt-in instant farewell', async t => {
   const h = harness({
-    llm: () => llmTool('d1', 'delegate_task', JSON.stringify({ objective: '调研竞品价格' }), '好的，我让后台先查。'),
+    llm: () => llmTool('d1', 'delegate_task', JSON.stringify({ objective: '调研竞品价格' }), '好的，我让后台先帮你仔细调研一下各家竞品的价格区间，有结果后马上汇报给你。'),
     ttsChunks: 8,
     ttsDelayMs: 5,
   });
   t.after(() => h.session.close());
 
-  // 1. Volume up: 0 LLM calls!
+  // 1. Volume up: 0 LLM calls, unmistakable +6 dB step!
   h.asr.say('大声一点', true);
   await h.waitFor('response.audio.done', 1);
   assert.equal(h.requests.length, 0, 'volume control must bypass LLM completely');
   const cfgEv = h.find('media.output.configured').at(-1);
-  assert.equal(cfgEv.data.volume_db, 3);
+  assert.equal(cfgEv.data.volume_db, 6);
   const ctrlEv = h.find('control.executed').at(-1);
   assert.equal(ctrlEv.data.intent, 'volume_up');
   assert.equal(h.find('response.audio.first').at(-1).data.fastControl, true);
   h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
 
-  // 2. Speed down: 0 LLM calls!
+  // 2. Speed down: 0 LLM calls, unmistakable -0.25x step!
   h.asr.say('说慢点', true);
   await h.waitFor('response.audio.done', 2);
   assert.equal(h.requests.length, 0, 'speed control must bypass LLM completely');
-  assert.equal(h.find('media.output.configured').at(-1).data.speed, 0.85);
+  assert.equal(h.find('media.output.configured').at(-1).data.speed, 0.75);
   h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
 
-  // 3. Pause & resume active speech without killing the run, plus in-place volume adjustment
-  h.asr.say('帮我查一下竞品价格', true); // triggers LLM + delegation d1 + 800ms speech
+  // 3. Mid-speech volume reconfigure + pause (sends response.audio.stop) + resume (0 extra LLM calls!)
+  h.asr.say('帮我查一下竞品价格', true); // triggers LLM + delegation d1 + long speech
   await h.waitFor('response.audio.started', 3);
   assert.equal(h.requests.length, 1);
-  // In-place volume adjustment while speaking must NOT interrupt the active reply!
-  h.asr.say('大声点', true);
+  // Mid-speech volume up flushes old buffer and immediately re-synthesizes unheard tail louder with 0 extra LLM calls!
+  h.asr.say('再大声点', true);
   const inPlaceVol = h.find('control.executed').find(e => e.data.intent === 'volume_up' && e.data.in_place === true);
-  assert.ok(inPlaceVol, 'volume adjustment during active speech must execute in-place');
-  assert.equal(h.find('response.interrupted').length, 0, 'in-place volume must not interrupt active run');
+  assert.ok(inPlaceVol, 'volume adjustment during active speech must execute immediately');
+  assert.equal(h.find('media.output.configured').at(-1).data.volume_db, 12);
+  assert.ok(h.find('response.audio.stop').some(e => e.data.reason === 'reconfigured'), 'must flush old-volume browser buffer');
+  assert.equal(h.find('response.interrupted').length, 0, 'reconfigure must not emit user_speech interruption');
+  await h.waitFor('response.audio.started', 4);
+  assert.equal(h.requests.length, 1, 're-speaking louder tail must bypass LLM');
+
+  // Pause mid-speech: immediately sends response.audio.stop(paused) to silence browser & freezes audio until resume!
   h.asr.say('暂停一下', true);
   await sleep(60);
   const pausedCtrl = h.find('control.executed').find(e => e.data.intent === 'pause_output');
   assert.ok(pausedCtrl, 'pause_output executed');
-  assert.equal(h.find('response.interrupted').length, 0, 'pause must not destroy the active run');
+  assert.ok(h.find('response.audio.stop').some(e => e.data.reason === 'paused'), 'pause must send response.audio.stop to silence client immediately');
   const binsAtPause = h.binaries;
   await sleep(160);
-  assert.equal(h.binaries, binsAtPause, 'manual pause must freeze server audio pumping');
+  assert.equal(h.binaries, binsAtPause, 'pause must stay completely silent until user resumes');
   h.asr.say('继续说', true);
   await h.waitFor('response.audio.done', 3);
-  assert.ok(h.binaries > binsAtPause, 'resume must continue pumping remaining audio');
+  assert.ok(h.binaries > binsAtPause, 'resume must continue speaking remaining text');
+  assert.equal(h.requests.length, 1, 'resume must bypass LLM completely');
   assert.ok(h.find('control.executed').some(e => e.data.intent === 'resume_output'));
   h.send({ action: 'playback.completed', ...h.find('response.audio.done').at(-1).data });
 

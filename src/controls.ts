@@ -34,43 +34,55 @@ export interface FastControlState {
 // Inner clause separators or task connectors disqualify a fast control match.
 const INNER_CLAUSE_RE = /[，,；;、\n]|(?:然后|接着|再帮我|再给我|顺便|并且|而且|如果|但是|不过|还有|以及|\band\b|\bthen\b|\bwith\b|\bbut\b|\bif\b|\bfor\b)/iu;
 
-const LEAD_FILLER_ZH = /^(?:嗯+|呃+|额+|啊+|哦+|好(?:的|嘞)?|行|请|麻烦|帮我|帮忙|给我|请你|麻烦你|能(?:不能)?|可以)\s*/u;
-const TRAIL_FILLER_ZH = /\s*(?:吧|呀|啊|哦|嘛|呢|哈|啦|呗|一下|一点|谢谢|好了|好吗|行吗)$/u;
+const LEAD_FILLER_ZH = /^(?:嗯+|呃+|额+|啊+|哦+|好(?:的|嘞)?|行|请|麻烦|帮我|帮忙|给我|请你|麻烦你|你|能不能|能|可以|再|稍微|略微|把)\s*/u;
+const TRAIL_FILLER_ZH = /\s*(?:吧|呀|啊|哦|嘛|呢|哈|啦|呗|儿|一下|一会|一会儿|一点儿|点儿|一点|一些|些|谢谢|好了|好吗|行吗)$/u;
 const LEAD_FILLER_EN = /^(?:hey|ok|okay|please|um|uh|well|just|can you|could you)\s+/i;
 const TRAIL_FILLER_EN = /\s+(?:please|thanks|thank you|now)$/i;
 
 const VOLUME_UP = new Set([
-  '大声点', '大声一点', '声音大点', '声音大一点', '声音调大', '调大音量', '音量调大', '音量大点', '音量大一点', '放大声音', '响一点',
+  '大声', '大声点', '大声一点', '大声点儿', '大声一点儿', '大点声', '大一点声',
+  '声音大', '声音大点', '声音大一点', '声音大点儿', '声音大一点儿', '声音调大', '声音调高', '声音再大点', '声音再大一点',
+  '调大音量', '调高音量', '音量调大', '音量调高', '音量大点', '音量大一点', '音量再大点', '音量再大一点',
+  '放大声音', '响一点', '说话大声', '说话大声点', '说话大声一点', '说大声点', '说大声一点', '讲大声点', '讲大声一点',
   'louder', 'volume up', 'turn it up', 'speak louder', 'turn up the volume',
 ]);
 
 const VOLUME_DOWN = new Set([
-  '小声点', '小声一点', '声音小点', '声音小一点', '声音调小', '调小音量', '音量调小', '音量小点', '音量小一点', '轻一点', '轻点说',
+  '小声', '小声点', '小声一点', '小声点儿', '小声一点儿', '小点声', '小一点声',
+  '声音小', '声音小点', '声音小一点', '声音小点儿', '声音小一点儿', '声音调小', '声音调低', '声音再小点', '声音再小一点',
+  '调小音量', '调低音量', '音量调小', '音量调低', '音量小点', '音量小一点', '音量再小点', '音量再小一点',
+  '轻一点', '轻点', '轻点说', '说话小声', '说话小声点', '说话小声一点', '说小声点', '说小声一点', '讲小声点', '讲小声一点',
   'quieter', 'softer', 'volume down', 'turn it down', 'speak softer', 'turn down the volume',
 ]);
 
 const SPEED_UP = new Set([
-  '快点', '快一点', '说快点', '说快一点', '讲快点', '讲快一点', '语速快点', '语速快一点', '调快语速', '语速调快', '加快语速',
+  '快点', '快一点', '快点儿', '快一点儿', '说快', '说快点', '说快一点', '说快点儿', '说快一点儿',
+  '说话快', '说话快点', '说话快一点', '讲快点', '讲快一点', '讲快点儿', '讲快一点儿',
+  '快点说', '快一点说', '快点讲', '快一点讲',
+  '语速快', '语速快点', '语速快一点', '语速再快点', '语速再快一点', '调快语速', '语速调快', '加快语速', '语速加快',
   'faster', 'speak faster', 'speed up', 'talk faster',
 ]);
 
 const SPEED_DOWN = new Set([
-  '慢点', '慢一点', '说慢点', '说慢一点', '讲慢点', '讲慢一点', '语速慢点', '语速慢一点', '调慢语速', '语速调慢', '放慢语速',
+  '慢点', '慢一点', '慢点儿', '慢一点儿', '说慢', '说慢点', '说慢一点', '说慢点儿', '说慢一点儿',
+  '说话慢', '说话慢点', '说话慢一点', '讲慢点', '讲慢一点', '讲慢点儿', '讲慢一点儿',
+  '慢点说', '慢一点说', '慢点讲', '慢一点讲',
+  '语速慢', '语速慢点', '语速慢一点', '语速再慢点', '语速再慢一点', '调慢语速', '语速调慢', '放慢语速', '语速放慢',
   'slower', 'speak slower', 'slow down', 'talk slower',
 ]);
 
 const SPEED_RESET = new Set([
-  '正常语速', '恢复语速', '恢复正常语速', '语速正常',
+  '正常语速', '恢复语速', '恢复正常语速', '语速正常', '语速恢复', '语速恢复正常',
   'normal speed', 'reset speed', 'default speed',
 ]);
 
 const PAUSE_OUTPUT = new Set([
-  '暂停', '暂停一下', '先暂停', '暂停播放',
+  '暂停', '暂停下', '暂停一下', '暂停一会', '暂停一会儿', '先暂停', '先暂停下', '先暂停一下', '暂停播放',
   'pause', 'pause playback',
 ]);
 
 const RESUME_OUTPUT = new Set([
-  '继续', '继续说', '继续讲', '接着说', '接着讲', '恢复播放', '继续播放',
+  '继续', '继续说', '继续讲', '接着说', '接着讲', '往下说', '往下讲', '继续往下说', '继续往下讲', '恢复播放', '继续播放', '可以继续了',
   'resume', 'continue', 'go on', 'keep going', 'carry on',
 ]);
 
@@ -124,7 +136,7 @@ function stripOuter(raw: string, personaNames: readonly string[] = []): string {
     VOLUME_UP.has(v) || VOLUME_DOWN.has(v) || SPEED_UP.has(v) || SPEED_DOWN.has(v) || SPEED_RESET.has(v)
     || PAUSE_OUTPUT.has(v) || RESUME_OUTPUT.has(v) || CANCEL_TASK.has(v) || FAREWELL.has(v);
 
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 4; i++) {
     if (isKnown(s)) break;
     const next = s
       .replace(LEAD_FILLER_ZH, '')
@@ -133,7 +145,7 @@ function stripOuter(raw: string, personaNames: readonly string[] = []): string {
     if (!next || next === s) break;
     s = next;
   }
-  for (let i = 0; i < 2; i++) {
+  for (let i = 0; i < 3; i++) {
     if (isKnown(s)) break;
     const next = s
       .replace(TRAIL_FILLER_ZH, '')

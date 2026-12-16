@@ -116,6 +116,8 @@ interface Run {
   segments: Segment[];
   /** Text whose audio has started streaming to the client. */
   spokenText: string;
+  /** Full plain text queued for TTS in this run (used to resume/reconfigure unheard tail). */
+  fullPlannedText?: string;
   audioStarted: boolean;
   queue: QueuedChunk[];
   ttsDone: boolean;
@@ -413,6 +415,7 @@ export class RealtimeSession {
   private speculativeAttempts = 0;
   private lastPrefillBasisNorm = '';
   private contextEpoch = 0;
+  private pausedResume: { text: string; at: number; sourceRunId: string } | null = null;
   private quietActions = false;
   private cloudPreheat: boolean;
   private readonly vision = new VisionFrameStore();
@@ -682,6 +685,7 @@ export class RealtimeSession {
     this.preheat?.abort();
     this.visionAbort?.abort('session_closed');
     this.cancelSpeculative('session_closed', false);
+    this.pausedResume = null;
     this.vision.clearAll();
     this.cleanVoiceSamples = [];
     this.resetUtteranceCapture();
@@ -1315,15 +1319,12 @@ export class RealtimeSession {
       if (run) {
         const decision = audible ? bargeIn(text, recent, false) : (isBackchannel(text) ? 'wait' : 'interrupt');
         if (decision === 'interrupt') {
-          const pausable = run.phase === 'speaking';
-          const fastHint = this.classifyCurrentFastControl(text, pausable, Boolean(run.manualPaused));
-          // Partial pause/volume/speed ONLY soft-holds temporarily (HOLD_MS), never permanently locks manualPaused!
-          if ((fastHint === 'pause_output' && pausable)
+          const fastHint = this.classifyCurrentFastControl(text, audible, this.hasPausedResume());
+          // Partial pause/volume/speed ONLY soft-holds temporarily (HOLD_MS), never permanently locks!
+          if ((fastHint === 'pause_output' && audible)
             || fastHint === 'volume_up' || fastHint === 'volume_down'
             || fastHint === 'speed_up' || fastHint === 'speed_down' || fastHint === 'speed_reset') {
             this.hold(run, false);
-          } else if (fastHint === 'resume_output' && run.manualPaused) {
-            this.release(run, true);
           } else {
             this.interrupt(run, 'user_speech');
           }
@@ -1340,32 +1341,26 @@ export class RealtimeSession {
     clearTimeout(this.speculativeTimer);
     this.speculativeTimer = undefined;
     this.lastPartialText = '';
-    const pausable = !!run && run.phase === 'speaking';
-    const fastIntent = this.classifyCurrentFastControl(text, pausable, Boolean(run?.manualPaused));
-    if (fastIntent === 'pause_output' && run && pausable) {
+    const fastIntent = this.classifyCurrentFastControl(text, audible, this.hasPausedResume());
+    if (fastIntent === 'pause_output' && run && audible) {
       this.cancelSpeculative('fast_control', false);
       this.resetUtteranceCapture();
-      this.hold(run, true);
-      this.usage.fastControls++;
-      this.emit('control.executed', { intent: 'pause_output', text, run_id: run.id, turn_id: run.turnId });
+      this.pauseActiveRun(run, text);
       return;
     }
-    if (fastIntent === 'resume_output' && run?.manualPaused) {
+    if (fastIntent === 'resume_output' && this.hasPausedResume()) {
       this.cancelSpeculative('fast_control', false);
       this.resetUtteranceCapture();
-      this.release(run, true);
-      this.usage.fastControls++;
-      this.emit('control.executed', { intent: 'resume_output', text, run_id: run.id, turn_id: run.turnId });
+      this.resumePausedSpeech(text, finalAt);
       return;
     }
-    // Adjust volume/speed in-place without interrupting an active thinking/speaking run.
+    // Adjust volume/speed immediately: if thinking, apply in-place; if speaking/draining,
+    // flush old-speed/volume browser buffer and re-speak unheard tail with new TTS settings!
     if (run && (fastIntent === 'volume_up' || fastIntent === 'volume_down'
       || fastIntent === 'speed_up' || fastIntent === 'speed_down' || fastIntent === 'speed_reset')) {
       this.cancelSpeculative('fast_control', false);
       this.resetUtteranceCapture();
-      this.applyMediaAdjustment(fastIntent, text, undefined, run);
-      this.usage.fastControls++;
-      this.release(run);
+      this.reconfigureActiveRun(run, fastIntent, text, finalAt);
       return;
     }
     if (run) {
@@ -1422,6 +1417,82 @@ export class RealtimeSession {
     return intent;
   }
 
+  private hasPausedResume(): boolean {
+    if (!this.pausedResume) return false;
+    if (Date.now() - this.pausedResume.at > MANUAL_PAUSE_MAX_MS) {
+      this.pausedResume = null;
+      return false;
+    }
+    return this.pausedResume.text.length > 0;
+  }
+
+  private unheardTail(run: Run): { heard: string; remainder: string } {
+    const played = this.playedMs(run);
+    const heard = this.heardText(run, played);
+    const planned = run.fullPlannedText && run.fullPlannedText.length >= run.spokenText.length
+      ? run.fullPlannedText
+      : run.spokenText;
+    const remainder = planned.slice(heard.length).replace(/^[，,、；;：:\s]+/u, '').trim();
+    return { heard, remainder };
+  }
+
+  private pauseActiveRun(run: Run, text: string) {
+    const { heard, remainder } = this.unheardTail(run);
+    const played = this.playedMs(run);
+    const keptSeq = this.cutMarks(run, played, heard.length, run.stoppedAtMs !== undefined);
+    const historyHeard = run.cuesEnabled ? this.heardHistory(run, played, keptSeq) : heard;
+    run.abort.abort();
+    // Send standard response.audio.stop so every client (web/phone/TV) immediately silences its playback buffer.
+    this.emit('response.audio.stop', { run_id: run.id, turn_id: run.turnId, reason: 'paused' });
+    this.setOwnHistory(run, (historyHeard || '……') + '（已暂停）', (heard || '……') + '（已暂停）');
+    this.pausedResume = remainder ? { text: remainder, at: Date.now(), sourceRunId: run.id } : null;
+    this.usage.fastControls++;
+    this.emit('control.executed', { intent: 'pause_output', text, run_id: run.id, turn_id: run.turnId, buffered_chars: remainder.length });
+    this.finishRun(run, 'aborted');
+  }
+
+  private resumePausedSpeech(text: string, finalAt: number) {
+    const paused = this.pausedResume;
+    this.pausedResume = null;
+    if (!paused?.text) return;
+    this.pausedResume = null;
+    this.cancelFarewell(false);
+    this.lastUserFinalAt = finalAt;
+    const turn = 'u' + ++this.userTurnSeq;
+    this.emit('input.transcript.done', { text, turn, fast_control: 'resume_output' });
+    this.usage.turns++;
+    this.usage.fastControls++;
+    this.emit('control.executed', { intent: 'resume_output', text, turn, resumed_chars: paused.text.length });
+    void this.speakDeterministicReply(turn, text, paused.text, false);
+  }
+
+  private reconfigureActiveRun(
+    run: Run,
+    intent: 'volume_up' | 'volume_down' | 'speed_up' | 'speed_down' | 'speed_reset',
+    text: string,
+    finalAt: number,
+  ) {
+    const confirmReply = this.applyMediaAdjustment(intent, text, undefined, run);
+    this.usage.fastControls++;
+    if (run.phase === 'thinking') {
+      this.release(run);
+      return;
+    }
+    const { heard, remainder } = this.unheardTail(run);
+    const played = this.playedMs(run);
+    const keptSeq = this.cutMarks(run, played, heard.length, run.stoppedAtMs !== undefined);
+    const historyHeard = run.cuesEnabled ? this.heardHistory(run, played, keptSeq) : heard;
+    run.abort.abort();
+    // Flush old-speed/volume audio buffered in the browser and immediately re-synthesize with the new settings.
+    this.emit('response.audio.stop', { run_id: run.id, turn_id: run.turnId, reason: 'reconfigured' });
+    this.setOwnHistory(run, historyHeard || '……', heard || '……');
+    this.finishRun(run, 'aborted');
+    this.lastUserFinalAt = finalAt;
+    const turn = 'u' + ++this.userTurnSeq;
+    const nextText = remainder.length >= 4 ? remainder : confirmReply;
+    void this.speakDeterministicReply(turn, text, nextText, false);
+  }
+
   private applyMediaAdjustment(
     intent: 'volume_up' | 'volume_down' | 'speed_up' | 'speed_down' | 'speed_reset',
     text: string,
@@ -1429,7 +1500,8 @@ export class RealtimeSession {
     run?: Run,
   ): string {
     if (intent === 'volume_up' || intent === 'volume_down') {
-      const nextDb = Math.max(-20, Math.min(16, this.volumeDb + (intent === 'volume_up' ? 3 : -3)));
+      // ±6 dB step (~±36% Volcengine Seed-TTS 3.0 volume) so the change is immediately audible.
+      const nextDb = Math.max(-18, Math.min(16, this.volumeDb + (intent === 'volume_up' ? 6 : -6)));
       this.outputConfigure({ volume_db: nextDb });
       this.emit('control.executed', {
         intent, text, ...(turn && { turn }), ...(run && { run_id: run.id, turn_id: run.turnId, in_place: true }),
@@ -1437,7 +1509,8 @@ export class RealtimeSession {
       });
       return intent === 'volume_up' ? '好的，声音调大了一点。' : '好的，声音调小了一点。';
     }
-    const rawSpeed = intent === 'speed_reset' ? 1 : this.speed + (intent === 'speed_up' ? 0.15 : -0.15);
+    // ±0.25x step (e.g., 1.0 -> 1.25 / 0.75) so speed change is unmistakably clear on Seed-TTS 3.0.
+    const rawSpeed = intent === 'speed_reset' ? 1 : this.speed + (intent === 'speed_up' ? 0.25 : -0.25);
     const nextSpeed = Math.round(Math.max(0.5, Math.min(1.5, rawSpeed)) * 100) / 100;
     this.outputConfigure({ speed: nextSpeed });
     this.emit('control.executed', {
@@ -1456,6 +1529,7 @@ export class RealtimeSession {
       if (running.length !== 1) return false;
       cancelId = running[0];
     }
+    this.pausedResume = null;
     this.cancelFarewell(false);
     this.lastUserFinalAt = finalAt;
     const turn = 'u' + ++this.userTurnSeq;
@@ -1486,6 +1560,7 @@ export class RealtimeSession {
     this.pushHistory({ role: 'user', content: userText });
     const run = this.newRun(inputTurn, true);
     run.fastControl = true;
+    run.fullPlannedText = replyText;
     this.current = run;
     run.historyIndex = this.pushHistory({ role: 'assistant', content: replyText }, replyText);
     if (endCall) this.beginFarewell(run, 'user_farewell');
@@ -1684,6 +1759,7 @@ export class RealtimeSession {
 
   private acceptInput(text: string, asrFinalAt?: number) {
     if (this.closed || !this.checkAccess()) return;
+    this.pausedResume = null;
     this.cancelFarewell(false);
     this.lastUserFinalAt = asrFinalAt ?? Date.now();
     const { promoted, prefillHit } = asrFinalAt !== undefined
@@ -2031,6 +2107,7 @@ export class RealtimeSession {
       const separator = sentenceSpace(emittedPlain, text);
       emittedHistory += separator + this.formatMarkedText(text, assigned);
       emittedPlain += separator + text;
+      run.fullPlannedText = emittedPlain;
       if (shouldNotify) notify();
     };
 
