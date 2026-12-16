@@ -2957,6 +2957,7 @@ export class RealtimeSession {
   /** Start one follow-up response for queued tool/delegation results when the floor is free. */
   private drain() {
     if (this.closed || this.pendingFarewell) return;
+    if (this.hasPausedResume()) return this.scheduleDrain(1000);
     // Give an explicit tool follow-up its own response before starting proactive announcements.
     const announce = this.pending.length || this.announceMode === 'off' ? [] : this.pendingAnnouncements();
     if (!this.pending.length && !announce.length) return;
