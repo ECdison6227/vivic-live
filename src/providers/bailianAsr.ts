@@ -18,6 +18,8 @@ export interface BailianAsrOptions {
   apiKey: string;
   model: keyof typeof BAILIAN_YUAN_PER_SECOND;
   vocabularyId?: string;
+  /** Optional VAD sentence-end silence threshold in ms ([200, 6000]); enables VAD punctuation mode when set. */
+  maxSentenceSilence?: number;
 }
 
 export const BAILIAN_KEY_ERROR = '百炼语音识别缺少密钥，请设置 DASHSCOPE_API_KEY';
@@ -42,14 +44,23 @@ export class BailianStreamingAsr extends EventEmitter {
 
   start() {
     if (this.ws || this.isClosed) return;
-    const { apiKey, model, vocabularyId } = this.options;
+    const { apiKey, model, vocabularyId, maxSentenceSilence } = this.options;
     if (!apiKey.trim()) throw new Error(BAILIAN_KEY_ERROR);
     const ws = new WebSocket(URL, { headers: { Authorization: 'bearer ' + apiKey }, perMessageDeflate: false });
     this.ws = ws;
     this.deadline = setTimeout(() => this.fail('等待任务启动超时'), 10_000);
     ws.on('open', () => this.command('run-task', {
       task_group: 'audio', task: 'asr', function: 'recognition', model,
-      parameters: { format: 'pcm', sample_rate: 16000, heartbeat: true, ...(vocabularyId && { vocabulary_id: vocabularyId }) },
+      parameters: {
+        format: 'pcm',
+        sample_rate: 16000,
+        heartbeat: true,
+        ...(vocabularyId && { vocabulary_id: vocabularyId }),
+        ...(maxSentenceSilence !== undefined && {
+          semantic_punctuation_enabled: false,
+          max_sentence_silence: maxSentenceSilence,
+        }),
+      },
       input: {},
     }));
     ws.on('message', (raw, binary) => {

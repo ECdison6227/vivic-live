@@ -390,7 +390,21 @@ export function loadConfig(env = process.env): Config {
   const bailianKey = spec.offline ? '' : (env.DASHSCOPE_API_KEY?.trim() ?? '');
   const rawBailianModel = spec.offline ? undefined : env.LIVE_BAILIAN_ASR_MODEL?.trim() || undefined;
   const vocabularyId = env.LIVE_BAILIAN_VOCABULARY_ID?.trim() || undefined;
-  const resolveBailian = () => ({ apiKey: bailianKey, model: bailianAsrModel(rawBailianModel), vocabularyId });
+  const rawBailianSilence = env.LIVE_BAILIAN_MAX_SENTENCE_SILENCE?.trim();
+  let maxSentenceSilence: number | undefined;
+  if (rawBailianSilence) {
+    const n = Number(rawBailianSilence);
+    if (!Number.isSafeInteger(n) || n < 200 || n > 6000) {
+      throw new Error('LIVE_BAILIAN_MAX_SENTENCE_SILENCE 必须是 200 至 6000 的整数毫秒数');
+    }
+    maxSentenceSilence = n;
+  }
+  const resolveBailian = () => ({
+    apiKey: bailianKey,
+    model: bailianAsrModel(rawBailianModel),
+    vocabularyId,
+    ...(maxSentenceSilence !== undefined && { maxSentenceSilence }),
+  });
   // A session can select Bailian even when the server defaults to another recogniser.
   let bailian = asrProvider === 'bailian' ? resolveBailian() : undefined;
   if (bailian && !bailian.apiKey) throw new Error(BAILIAN_KEY_ERROR);

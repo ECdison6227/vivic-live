@@ -750,5 +750,37 @@ test('review regressions: partial pause never deadlocks, gated speculation yield
     assert.equal(capturedAsr?.partialsWanted(), true, 'DeepSeek ASR must emit partials when gated speculation is active');
     dsSession.onText(JSON.stringify({ action: 'session.update', session: { speculative: 'off' } }));
     assert.equal(capturedAsr?.partialsWanted(), false, 'DeepSeek ASR disables idle partials when speculation turns off');
+
+    // Bailian max_sentence_silence config validation
+    const bailianCfg = loadConfig({
+      DASHSCOPE_API_KEY: 'dash-k', VOLC_API_KEY: 'v-key', LIVE_LLM_API_KEY: 'k',
+      LIVE_ASR_PROVIDER: 'bailian', LIVE_BAILIAN_MAX_SENTENCE_SILENCE: '350', LIVE_USAGE_LOG: devNull,
+    });
+    assert.equal(bailianCfg.bailian.maxSentenceSilence, 350);
+    assert.throws(() => loadConfig({
+      DASHSCOPE_API_KEY: 'dash-k', VOLC_API_KEY: 'v-key', LIVE_LLM_API_KEY: 'k',
+      LIVE_ASR_PROVIDER: 'bailian', LIVE_BAILIAN_MAX_SENTENCE_SILENCE: '100',
+    }), /200 至 6000/);
+
+    // Speculative quiet-pause guard: does NOT waste a call mid-syllable while loud audio keeps arriving,
+    // then immediately fires once silence reaches stableMs / onSpeechStop!
+    const qh = harness({ llm: () => llmText('明天上海多云。') }, {
+      env: { LIVE_SPECULATIVE_MODE: 'gated', LIVE_SPECULATIVE_STABLE_MS: '60' },
+    });
+    t.after(() => qh.session.close());
+    qh.session.onBinary(loudPcm(160)); // triggers userSpeaking = true
+    qh.asr.say('明天上海', false);
+    await sleep(30);
+    qh.session.onBinary(loudPcm(40)); // still talking!
+    await sleep(45);
+    assert.equal(qh.requests.length, 0, 'must not fire mid-syllable while loud audio is still arriving');
+    qh.asr.say('明天上海天气怎么样', false);
+    qh.session.onBinary(silentPcm(460)); // triggers onSpeechStop -> immediate gated launch
+    await sleep(30);
+    assert.equal(qh.requests.length, 1, 'launches immediately once user stops speaking');
+    qh.asr.say('明天上海天气怎么样', true);
+    await qh.waitFor('response.audio.done', 1);
+    assert.equal(qh.requests.length, 1, 'speculative hit reuses the draft cleanly');
+    assert.equal(qh.find('response.audio.first')[0].data.speculative, 'hit');
   });
 });

@@ -123,7 +123,11 @@ test('百炼在 task-started 后分帧发送，返回 partial 和 final，收到
 
 test('握手期间结束输入仍发送尾帧，模型和热词沿用配置', { timeout: 3000 }, async t => {
   const connect = fakeDashScope(t);
-  const asr = new BailianStreamingAsr(cfg({ LIVE_BAILIAN_ASR_MODEL: 'paraformer-realtime-v2', LIVE_BAILIAN_VOCABULARY_ID: 'words' }).bailian);
+  const asr = new BailianStreamingAsr(cfg({
+    LIVE_BAILIAN_ASR_MODEL: 'paraformer-realtime-v2',
+    LIVE_BAILIAN_VOCABULARY_ID: 'words',
+    LIVE_BAILIAN_MAX_SENTENCE_SILENCE: '350',
+  }).bailian);
   asr.start();
   asr.push(Buffer.alloc(640, 42));
   asr.finish();
@@ -131,6 +135,8 @@ test('握手期间结束输入仍发送尾帧，模型和热词沿用配置', { 
   const run = await peer.command();
   assert.equal(run.payload.model, 'paraformer-realtime-v2');
   assert.equal(run.payload.parameters.vocabulary_id, 'words');
+  assert.equal(run.payload.parameters.semantic_punctuation_enabled, false);
+  assert.equal(run.payload.parameters.max_sentence_silence, 350);
   peer.event(run.header.task_id, 'task-started');
   assert.deepEqual((await peer.frame()).data, Buffer.alloc(640, 42));
   assert.equal((await peer.command()).header.action, 'finish-task');

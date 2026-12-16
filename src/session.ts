@@ -398,6 +398,7 @@ export class RealtimeSession {
   private vad = createVad({ threshold: 0.02, onsetMs: 120, hangoverMs: 400 });
   private userSpeaking = false;
   private speechStartedAt = 0;
+  private lastLoudAt = 0;
   private lastSpeechStoppedAt = 0;
   private lastBargeTriggerAt = 0;
   private lastPartialAt = 0;
@@ -627,7 +628,9 @@ export class RealtimeSession {
     this.remember(pcm);
     this.asr?.push(pcm);
     if (this.closed) return;
-    const event = this.vad.step(this.micEnabled ? rms(pcm) : 0, pcm.length / 32);
+    const energy = this.micEnabled ? rms(pcm) : 0;
+    if (energy >= 0.02) this.lastLoudAt = Date.now();
+    const event = this.vad.step(energy, pcm.length / 32);
     if (event === 'start') {
       if (collect) {
         if (++this.utteranceCaptureSegments === 1) {
@@ -1212,6 +1215,7 @@ export class RealtimeSession {
   private onSpeechStart() {
     this.userSpeaking = true;
     this.speechStartedAt = Date.now();
+    this.lastLoudAt = this.speechStartedAt;
     this.lastBargeTriggerAt = this.speechStartedAt;
     // User resumed speaking: cancel any in-flight speculative draft so stale partials never leak.
     this.cancelSpeculative('speech_resumed', true);
@@ -1226,6 +1230,9 @@ export class RealtimeSession {
     this.lastSpeechStoppedAt = Date.now();
     this.emit('input.speech.stopped', {});
     this.holdFarewellAfterSpeechStop();
+    if (this.lastPartialText && !this.speculative) {
+      this.scheduleSpeculative(this.lastPartialText, true);
+    }
     this.scheduleDrain(300);
   }
 
@@ -1520,14 +1527,14 @@ export class RealtimeSession {
     return true;
   }
 
-  private scheduleSpeculative(partial: string) {
+  private scheduleSpeculative(partial: string, immediate = false) {
     if (this.speculativeMode === 'off' || this.mode !== 'full' || this.closed || this.meeting || this.pendingFarewell || this.current) return;
     if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
     // Never speculate right after assistant audio to avoid amplifying speaker echo.
     if (this.lastAudioEnd > 0 && Date.now() - this.lastAudioEnd < 800) return;
     const norm = normalize(partial);
     if (!norm) return;
-    if (norm === normalize(this.lastPartialText)) return;
+    if (!immediate && norm === normalize(this.lastPartialText)) return;
     this.lastPartialText = partial;
     // Partial changed: cancel any outdated speculative draft immediately.
     if (this.speculative && this.speculative.basisNorm !== norm) {
@@ -1538,16 +1545,30 @@ export class RealtimeSession {
     if ([...norm].length < 3 || isBackchannel(partial)) return;
     if (mayRequestVoiceChange(partial) || this.classifyCurrentFastControl(partial, false, false)) return;
     if (this.speculativeAttempts >= this.speculativeMaxAttempts) return;
-    if (this.speculativeMode === 'gated' && this.speculativeAttempts >= 1) return;
     const captured = partial;
     const capturedNorm = norm;
-    this.speculativeTimer = setTimeout(() => {
-      this.speculativeTimer = undefined;
-      if (this.closed || this.current || this.meeting || this.pendingFarewell) return;
-      if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
-      if (normalize(this.lastPartialText) !== capturedNorm) return;
+    const arm = (delayMs: number) => {
+      this.speculativeTimer = setTimeout(() => {
+        this.speculativeTimer = undefined;
+        if (this.closed || this.current || this.meeting || this.pendingFarewell) return;
+        if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
+        if (normalize(this.lastPartialText) !== capturedNorm) return;
+        // Avoid firing mid-syllable while active speech energy is still arriving; wait for real pause silence.
+        if (this.userSpeaking && this.lastLoudAt > 0) {
+          const quietFor = Date.now() - this.lastLoudAt;
+          if (quietFor < this.speculativeStableMs) {
+            arm(Math.max(40, this.speculativeStableMs - quietFor));
+            return;
+          }
+        }
+        void this.launchSpeculative(captured, capturedNorm);
+      }, delayMs);
+    };
+    if (immediate && !this.userSpeaking) {
       void this.launchSpeculative(captured, capturedNorm);
-    }, this.speculativeStableMs);
+    } else {
+      arm(this.speculativeStableMs);
+    }
   }
 
   private async launchSpeculative(basisText: string, basisNorm: string) {
@@ -1555,7 +1576,6 @@ export class RealtimeSession {
     if (this.speculativeMode === 'off' || this.mode !== 'full') return;
     if (this.speculativeMode === 'gated' && !this.canStartGatedSpeculation()) return;
     if (this.speculativeAttempts >= this.speculativeMaxAttempts) return;
-    if (this.speculativeMode === 'gated' && this.speculativeAttempts >= 1) return;
     this.speculativeAttempts++;
     this.usage.speculativeAttempts++;
     const abort = new AbortController();
